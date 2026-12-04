@@ -30,6 +30,9 @@
 #ifdef CONFIG_USB_AUDIO_SINK
 #include "usb_audio_sink.h"
 #endif
+#ifdef CONFIG_LINK_TEST
+#include "linktest.h"
+#endif
 
 #ifdef CONFIG_SOFTWARE_EQ
 #include "audio_eq.h"
@@ -513,6 +516,17 @@ void app_main(void) {
     ESP_LOGI(TAG, "Ethernet connected — skipping WiFi");
   }
   log_dram("eth+wifi");
+
+#ifdef CONFIG_LINK_TEST
+  // ESP-NOW rides on the Wi-Fi driver, so a board on Ethernet has no test.
+  if (!eth_available) {
+    esp_err_t lt_err = linktest_init();
+    if (lt_err != ESP_OK) {
+      ESP_LOGE(TAG, "Link test init failed: %s", esp_err_to_name(lt_err));
+    }
+    log_dram("link test");
+  }
+#endif
 
   // Start services that work on any interface
 #ifdef CONFIG_SENDSPIN_ENABLE

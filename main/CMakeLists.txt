@@ -84,6 +84,15 @@ if(CONFIG_USB_AUDIO_SINK)
     list(APPEND SRC_FILES "audio/usb_audio_sink.c")
 endif()
 
+# ESP-NOW link test (test firmware, see docs/features/link-test.md)
+if(CONFIG_LINK_TEST)
+    list(APPEND SRC_FILES "linktest/linktest.c")
+    list(APPEND SRC_FILES "linktest/linktest_proto.c")
+    list(APPEND SRC_FILES "linktest/linktest_rx.c")
+    list(APPEND SRC_FILES "linktest/iec61937.c")
+    list(APPEND SRC_FILES "linktest/ac3_frame.c")
+endif()
+
 # W5500 SPI Ethernet
 if(CONFIG_ETH_W5500_ENABLED)
     list(APPEND SRC_FILES "network/ethernet.c")
@@ -108,6 +117,7 @@ set( INC_DIRS
     "network"
     "sendspin"
     "usb"
+    "linktest"
 )
 
 set( DEPS
@@ -137,6 +147,8 @@ set( DEPS
     audio-resampler
     esp_eth
     spiffs_storage
+    console
+    liba52
 )
 
 # Bluetooth component only needed when A2DP is enabled

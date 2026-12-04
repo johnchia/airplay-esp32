@@ -1,0 +1,903 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * ESP-NOW link test: the sender, the listener and the AC-3 decode load.
+ *
+ * Sender: frames come from the USB host (linktest_usb_feed) or from the
+ * pattern generator, wait in a small table, and a task woken every
+ * millisecond sends each one's copies when they fall due.
+ *
+ * Listener: the receive callback puts frames back together (linktest_rx.c)
+ * and hands whole AC-3 frames to a low-priority task that decodes them with
+ * liba52 and throws the output away.
+ */
+
+#include "linktest.h"
+
+#include "ac3_frame.h"
+#include "iec61937.h"
+#include "linktest_proto.h"
+#include "linktest_rx.h"
+#include "wifi.h"
+
+#include "a52.h"
+#include "cJSON.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_now.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "sdkconfig.h"
+
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+#include "esp_console.h"
+#define LINKTEST_CONSOLE 1
+#endif
+
+static const char *TAG = "linktest";
+
+static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
+                                                    0xFF, 0xFF, 0xFF};
+
+// Frames waiting for their copies to go out. The longest wait is four copies
+// 30 ms apart, 90 ms, against a new PCM frame every 2 ms at worst.
+#define TX_POOL 48
+// 48 kHz, 16-bit, one channel.
+#define PCM_BYTES_PER_MS 96
+
+#define SENDER_TASK_STACK 4096
+#define SENDER_TASK_PRIO  12
+#define DECODE_TASK_STACK 8192
+#define DECODE_TASK_PRIO  5
+#define DECODE_POOL       4
+#define AC3_FRAME_US      32000
+
+#if CONFIG_FREERTOS_UNICORE
+#define TASK_CORE 0
+#else
+#define TASK_CORE 1
+#endif
+
+// ============================================================================
+// Sender state
+// ============================================================================
+
+typedef struct {
+  bool active;
+  uint8_t format;
+  uint8_t next_copy;
+  uint8_t copies;
+  uint8_t spacing_ms;
+  uint16_t len;
+  uint32_t frame_no;
+  uint32_t frame_us;
+  int64_t due_us;
+  uint8_t *data; // LT_MAX_FRAME bytes
+} tx_rec_t;
+
+typedef struct {
+  uint32_t bursts_other; // IEC 61937 bursts that were not AC-3
+  uint32_t ac3_ok;
+  uint32_t ac3_crc_fail;
+  uint16_t ac3_kbps;
+  uint32_t frames_queued;
+  uint32_t frames_sent; // every copy handed over
+  uint32_t packets_sent;
+  uint32_t send_no_mem; // esp_now_send had no buffer: the sender is behind
+  uint32_t send_err;    // esp_now_send failed some other way
+  uint32_t send_cb_fail;
+  uint32_t overflow; // frames dropped because the table was full
+  uint32_t active_max;
+  uint32_t late_max_us; // longest a copy went out after it fell due
+} tx_counts_t;
+
+static struct {
+  SemaphoreHandle_t lock;
+  TaskHandle_t task;
+  iec61937_t *parser;
+
+  // Settings, as last applied.
+  uint8_t copies;
+  uint8_t spacing_ms;
+  uint8_t rate_mbps;
+  uint8_t pcm_slots;
+  uint8_t pcm_frame_ms;
+  int32_t pcm_request; // seconds asked for since the last apply, -1 for none
+  esp_err_t rate_err;  // what esp_now_set_peer_rate_config answered
+
+  // The run.
+  uint16_t stream_id;
+  uint32_t next_frame_no;
+  int64_t run_start_us;
+  bool pcm_running;
+  int64_t pcm_next_us;
+  int64_t pcm_end_us;
+  tx_rec_t rec[TX_POOL];
+  tx_counts_t n;
+} s_tx;
+
+// ============================================================================
+// Listener state
+// ============================================================================
+
+typedef struct {
+  uint8_t sender[ESP_NOW_ETH_ALEN];
+  int64_t first_us;
+  int64_t last_us;
+  uint32_t ac3_crc_fail;
+  uint32_t pattern_fail;
+  // The callback's clock less the radio's timestamp: a steady few hundred
+  // microseconds if the two are the same clock.
+  int32_t cb_lag_min_us;
+  int32_t cb_lag_max_us;
+  uint32_t decoded;
+  uint32_t decode_err;
+  uint32_t decode_dropped; // frames that found the decoder's queue full
+  uint64_t decode_sum_us;
+  uint32_t decode_max_us;
+} rx_extra_t;
+
+typedef struct {
+  uint8_t idx;
+  uint16_t len;
+} decode_job_t;
+
+static struct {
+  SemaphoreHandle_t lock;
+  lt_rx_t *rx;
+  rx_extra_t x;
+  bool decode;
+  QueueHandle_t jobs;
+  QueueHandle_t free_bufs;
+  uint8_t *bufs[DECODE_POOL];
+} s_rx;
+
+static bool s_ready;
+
+static void *alloc_big(size_t size) {
+  void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return p != NULL ? p : malloc(size);
+}
+
+// ============================================================================
+// Sender
+// ============================================================================
+
+static esp_err_t apply_rate(uint8_t mbps) {
+  esp_now_rate_config_t cfg = {.phymode = WIFI_PHY_MODE_11G};
+  switch (mbps) {
+  case 1:
+    cfg.phymode = WIFI_PHY_MODE_11B;
+    cfg.rate = WIFI_PHY_RATE_1M_L;
+    break;
+  case 6:
+    cfg.rate = WIFI_PHY_RATE_6M;
+    break;
+  case 9:
+    cfg.rate = WIFI_PHY_RATE_9M;
+    break;
+  case 12:
+    cfg.rate = WIFI_PHY_RATE_12M;
+    break;
+  case 18:
+    cfg.rate = WIFI_PHY_RATE_18M;
+    break;
+  case 24:
+    cfg.rate = WIFI_PHY_RATE_24M;
+    break;
+  case 36:
+    cfg.rate = WIFI_PHY_RATE_36M;
+    break;
+  case 48:
+    cfg.rate = WIFI_PHY_RATE_48M;
+    break;
+  case 54:
+    cfg.rate = WIFI_PHY_RATE_54M;
+    break;
+  default:
+    return ESP_ERR_INVALID_ARG;
+  }
+  return esp_now_set_peer_rate_config(BROADCAST, &cfg);
+}
+
+// Lock held. A new stream id makes every listener start its counts again.
+static void new_run(void) {
+  uint16_t id;
+  do {
+    id = (uint16_t)esp_random();
+  } while (id == s_tx.stream_id);
+  s_tx.stream_id = id;
+  s_tx.next_frame_no = 0;
+  s_tx.run_start_us = esp_timer_get_time();
+  s_tx.pcm_running = false;
+  for (int i = 0; i < TX_POOL; i++) {
+    s_tx.rec[i].active = false;
+  }
+  memset(&s_tx.n, 0, sizeof(s_tx.n));
+}
+
+// Lock held. NULL, and one more overflow, if every record is in use.
+static tx_rec_t *rec_alloc(void) {
+  tx_rec_t *found = NULL;
+  uint32_t active = 1;
+  for (int i = 0; i < TX_POOL; i++) {
+    if (s_tx.rec[i].active) {
+      active++;
+    } else if (found == NULL) {
+      found = &s_tx.rec[i];
+    }
+  }
+  if (found == NULL) {
+    s_tx.n.overflow++;
+    return NULL;
+  }
+  if (active > s_tx.n.active_max) {
+    s_tx.n.active_max = active;
+  }
+  found->active = true;
+  found->next_copy = 0;
+  found->copies = s_tx.copies;
+  found->spacing_ms = s_tx.spacing_ms;
+  found->frame_no = s_tx.next_frame_no++;
+  s_tx.n.frames_queued++;
+  return found;
+}
+
+// Lock held. Send every fragment of the record's next copy.
+static void send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
+  lt_header_t h = {
+      .format = rec->format,
+      .stream_id = s_tx.stream_id,
+      .frag_count = (uint8_t)lt_frag_count(rec->len),
+      .frame_no = rec->frame_no,
+      .frame_len = rec->len,
+      .copy_idx = rec->next_copy,
+      .copy_count = rec->copies,
+      .rate_mbps = s_tx.rate_mbps,
+      .spacing_ms = rec->spacing_ms,
+      .frame_us = rec->frame_us,
+  };
+  uint32_t late = (uint32_t)(now - rec->due_us);
+  if (late > s_tx.n.late_max_us) {
+    s_tx.n.late_max_us = late;
+  }
+  for (unsigned frag = 0; frag < h.frag_count; frag++) {
+    size_t off = (size_t)frag * LT_MAX_FRAG;
+    size_t n = rec->len - off;
+    if (n > LT_MAX_FRAG) {
+      n = LT_MAX_FRAG;
+    }
+    h.frag_idx = (uint8_t)frag;
+    h.frag_off = (uint16_t)off;
+    h.tx_us = (uint32_t)esp_timer_get_time();
+    lt_header_pack(&h, pkt);
+    memcpy(pkt + LT_HEADER_SIZE, rec->data + off, n);
+    esp_err_t err = esp_now_send(BROADCAST, pkt, LT_HEADER_SIZE + n);
+    if (err == ESP_OK) {
+      s_tx.n.packets_sent++;
+    } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
+      s_tx.n.send_no_mem++;
+    } else {
+      s_tx.n.send_err++;
+    }
+  }
+  rec->next_copy++;
+  if (rec->next_copy >= rec->copies) {
+    rec->active = false;
+    s_tx.n.frames_sent++;
+  } else {
+    rec->due_us += (int64_t)rec->spacing_ms * 1000;
+  }
+}
+
+// Lock held. Make the pattern frames that have fallen due.
+static void pcm_generate(int64_t now) {
+  if (!s_tx.pcm_running) {
+    return;
+  }
+  if (now >= s_tx.pcm_end_us) {
+    s_tx.pcm_running = false;
+    ESP_LOGI(TAG, "PCM run finished: %" PRIu32 " frames", s_tx.next_frame_no);
+    return;
+  }
+  size_t len = (size_t)s_tx.pcm_slots * s_tx.pcm_frame_ms * PCM_BYTES_PER_MS;
+  // Bounded, so a long stall is not answered with a flood.
+  for (int i = 0; i < 4 && now >= s_tx.pcm_next_us; i++) {
+    tx_rec_t *rec = rec_alloc();
+    if (rec != NULL) {
+      rec->format = LT_FORMAT_PATTERN;
+      rec->len = (uint16_t)len;
+      rec->frame_us = (uint32_t)s_tx.pcm_next_us;
+      rec->due_us = s_tx.pcm_next_us;
+      lt_pattern_fill(rec->data, len, rec->frame_no);
+    }
+    s_tx.pcm_next_us += (int64_t)s_tx.pcm_frame_ms * 1000;
+  }
+}
+
+static void sender_task(void *arg) {
+  (void)arg;
+  uint8_t *pkt = malloc(LT_MAX_PACKET);
+  if (pkt == NULL) {
+    ESP_LOGE(TAG, "No memory for the sender's packet");
+    vTaskDelete(NULL);
+    return;
+  }
+  for (;;) {
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+    int64_t now = esp_timer_get_time();
+    pcm_generate(now);
+    for (int i = 0; i < TX_POOL; i++) {
+      tx_rec_t *rec = &s_tx.rec[i];
+      // A spacing of zero sends the copies back to back.
+      while (rec->active && rec->due_us <= now) {
+        send_copy(rec, pkt, now);
+      }
+    }
+    xSemaphoreGive(s_tx.lock);
+  }
+}
+
+static void tick_cb(void *arg) {
+  (void)arg;
+  if (s_tx.task != NULL) {
+    xTaskNotifyGive(s_tx.task);
+  }
+}
+
+static void on_sent(const esp_now_send_info_t *info,
+                    esp_now_send_status_t status) {
+  (void)info;
+  if (status != ESP_NOW_SEND_SUCCESS) {
+    // A lone counter, read for display only.
+    s_tx.n.send_cb_fail++;
+  }
+}
+
+// From iec61937_feed(), on the USB speaker task.
+static void on_burst(void *ctx, uint8_t type, const uint8_t *payload,
+                     size_t len, uint64_t offset) {
+  (void)ctx;
+  (void)offset;
+  int64_t now = esp_timer_get_time();
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  ac3_frame_info_t info;
+  if (type != IEC61937_TYPE_AC3) {
+    s_tx.n.bursts_other++;
+  } else if (!ac3_frame_check(payload, len) ||
+             !ac3_frame_parse(payload, len, &info)) {
+    // The host is not bit-exact, or USB dropped part of the burst.
+    s_tx.n.ac3_crc_fail++;
+  } else {
+    s_tx.n.ac3_ok++;
+    s_tx.n.ac3_kbps = info.bitrate_kbps;
+    tx_rec_t *rec = s_tx.pcm_running ? NULL : rec_alloc();
+    if (rec != NULL) {
+      rec->format = LT_FORMAT_AC3;
+      rec->len = (uint16_t)len;
+      rec->frame_us = (uint32_t)now;
+      rec->due_us = now;
+      memcpy(rec->data, payload, len);
+    }
+  }
+  xSemaphoreGive(s_tx.lock);
+}
+
+void linktest_usb_feed(const uint8_t *data, size_t len) {
+  if (s_ready) {
+    iec61937_feed(s_tx.parser, data, len);
+  }
+}
+
+// ============================================================================
+// Listener
+// ============================================================================
+
+// From lt_rx_packet(), on the Wi-Fi task with the listener's lock held.
+static void on_frame(void *ctx, const lt_header_t *h, const uint8_t *frame,
+                     size_t len) {
+  (void)ctx;
+  if (h->format == LT_FORMAT_PATTERN) {
+    if (!lt_pattern_check(frame, len, h->frame_no)) {
+      s_rx.x.pattern_fail++;
+    }
+    return;
+  }
+  if (h->format != LT_FORMAT_AC3) {
+    return;
+  }
+  if (!ac3_frame_check(frame, len)) {
+    s_rx.x.ac3_crc_fail++;
+    return;
+  }
+  if (!s_rx.decode) {
+    return;
+  }
+  decode_job_t job = {.len = (uint16_t)len};
+  if (xQueueReceive(s_rx.free_bufs, &job.idx, 0) != pdTRUE) {
+    s_rx.x.decode_dropped++;
+    return;
+  }
+  memcpy(s_rx.bufs[job.idx], frame, len);
+  xQueueSend(s_rx.jobs, &job, 0);
+}
+
+static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data,
+                    int len) {
+  int64_t now = esp_timer_get_time();
+  if (len <= 0) {
+    return;
+  }
+  uint32_t mac_us = info->rx_ctrl->timestamp;
+  int8_t rssi = (int8_t)info->rx_ctrl->rssi;
+
+  xSemaphoreTake(s_rx.lock, portMAX_DELAY);
+  lt_header_t h;
+  bool ours = lt_header_parse(data, (size_t)len, &h);
+  // Before the packet is counted, as it may complete a frame by itself.
+  if (ours && (!s_rx.rx->started || h.stream_id != s_rx.rx->stats.stream_id)) {
+    memset(&s_rx.x, 0, sizeof(s_rx.x));
+    memcpy(s_rx.x.sender, info->src_addr, ESP_NOW_ETH_ALEN);
+    s_rx.x.first_us = now;
+    s_rx.x.cb_lag_min_us = INT32_MAX;
+    s_rx.x.cb_lag_max_us = INT32_MIN;
+  }
+  if (ours) {
+    int32_t lag = (int32_t)((uint32_t)now - mac_us);
+    if (lag < s_rx.x.cb_lag_min_us) {
+      s_rx.x.cb_lag_min_us = lag;
+    }
+    if (lag > s_rx.x.cb_lag_max_us) {
+      s_rx.x.cb_lag_max_us = lag;
+    }
+    s_rx.x.last_us = now;
+  }
+  lt_rx_packet(s_rx.rx, data, (size_t)len, mac_us, (uint32_t)now, rssi);
+  xSemaphoreGive(s_rx.lock);
+}
+
+// Decode one frame to 5.1 and discard it. False if liba52 refuses it.
+static bool decode_frame(a52_state_t *state, uint8_t *buf, size_t len) {
+  int flags = 0;
+  int sample_rate = 0;
+  int bit_rate = 0;
+  if (a52_syncinfo(buf, &flags, &sample_rate, &bit_rate) != (int)len) {
+    return false;
+  }
+  // Every channel, as the subwoofer needs for its bass sum.
+  flags = A52_3F2R | A52_LFE | A52_ADJUST_LEVEL;
+  sample_t level = 1;
+  if (a52_frame(state, buf, &flags, &level, 0) != 0) {
+    return false;
+  }
+  for (int block = 0; block < 6; block++) {
+    if (a52_block(state) != 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static void decode_task(void *arg) {
+  (void)arg;
+  a52_state_t *state = a52_init(0);
+  if (state == NULL) {
+    ESP_LOGE(TAG, "No memory for the AC-3 decoder");
+    vTaskDelete(NULL);
+    return;
+  }
+  for (;;) {
+    decode_job_t job;
+    xQueueReceive(s_rx.jobs, &job, portMAX_DELAY);
+    // Wall time, so it includes whatever pre-empted the decode: the load a
+    // speaker would see with its radio running.
+    int64_t start = esp_timer_get_time();
+    bool ok = decode_frame(state, s_rx.bufs[job.idx], job.len);
+    uint32_t took = (uint32_t)(esp_timer_get_time() - start);
+    xQueueSend(s_rx.free_bufs, &job.idx, 0);
+
+    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
+    if (ok) {
+      s_rx.x.decoded++;
+      s_rx.x.decode_sum_us += took;
+      if (took > s_rx.x.decode_max_us) {
+        s_rx.x.decode_max_us = took;
+      }
+    } else {
+      s_rx.x.decode_err++;
+    }
+    xSemaphoreGive(s_rx.lock);
+  }
+}
+
+// ============================================================================
+// Settings
+// ============================================================================
+
+esp_err_t linktest_set(const char *key, int value) {
+  if (!s_ready) {
+    return ESP_ERR_INVALID_STATE;
+  }
+  esp_err_t err = ESP_OK;
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  if (strcmp(key, "copies") == 0) {
+    if (value >= 1 && value <= LT_MAX_COPIES) {
+      s_tx.copies = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "spacing_ms") == 0) {
+    if (value >= 0 && value <= 30) {
+      s_tx.spacing_ms = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "rate") == 0) {
+    err = value >= 1 && value <= 54 ? apply_rate((uint8_t)value)
+                                    : ESP_ERR_INVALID_ARG;
+    if (err != ESP_ERR_INVALID_ARG) {
+      // Kept even when the radio refuses, so the status shows what it said.
+      s_tx.rate_mbps = (uint8_t)value;
+      s_tx.rate_err = err;
+    }
+  } else if (strcmp(key, "pcm_slots") == 0) {
+    if (value >= 1 && value <= 6) {
+      s_tx.pcm_slots = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "pcm_frame_ms") == 0) {
+    if (value >= 2 && value <= 5) {
+      s_tx.pcm_frame_ms = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "pcm_seconds") == 0) {
+    if (value >= 0 && value <= 86400) {
+      s_tx.pcm_request = value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "channel") == 0) {
+    err = value >= 1 && value <= 13
+              ? esp_wifi_set_channel((uint8_t)value, WIFI_SECOND_CHAN_NONE)
+              : ESP_ERR_INVALID_ARG;
+  } else if (strcmp(key, "decode") == 0) {
+    s_rx.decode = value != 0;
+  } else if (strcmp(key, "reset") == 0) {
+    xSemaphoreTake(s_rx.lock, portMAX_DELAY);
+    lt_rx_reset(s_rx.rx);
+    memset(&s_rx.x, 0, sizeof(s_rx.x));
+    xSemaphoreGive(s_rx.lock);
+  } else {
+    err = ESP_ERR_NOT_FOUND;
+  }
+  xSemaphoreGive(s_tx.lock);
+  return err;
+}
+
+void linktest_apply(void) {
+  if (!s_ready) {
+    return;
+  }
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  new_run();
+  if (s_tx.pcm_request > 0) {
+    s_tx.pcm_running = true;
+    s_tx.pcm_next_us = s_tx.run_start_us;
+    s_tx.pcm_end_us = s_tx.run_start_us + (int64_t)s_tx.pcm_request * 1000000;
+    ESP_LOGI(TAG, "PCM run: %u slots, %u ms frames, %" PRId32 " s",
+             s_tx.pcm_slots, s_tx.pcm_frame_ms, s_tx.pcm_request);
+  }
+  s_tx.pcm_request = -1;
+  ESP_LOGI(TAG, "Run %04x: %u copies %u ms apart at %u Mbps (%s)",
+           s_tx.stream_id, s_tx.copies, s_tx.spacing_ms, s_tx.rate_mbps,
+           esp_err_to_name(s_tx.rate_err));
+  xSemaphoreGive(s_tx.lock);
+}
+
+// ============================================================================
+// Status
+// ============================================================================
+
+static void add_hist(cJSON *obj, const char *name, const uint32_t *hist,
+                     int bins) {
+  cJSON *arr = cJSON_AddArrayToObject(obj, name);
+  for (int i = 0; i < bins; i++) {
+    cJSON_AddItemToArray(arr, cJSON_CreateNumber(hist[i]));
+  }
+}
+
+static void add_jitter(cJSON *obj, const char *name, const lt_jitter_t *j) {
+  cJSON *o = cJSON_AddObjectToObject(obj, name);
+  add_hist(o, "hist", j->hist, LT_JITTER_BINS);
+  cJSON_AddNumberToObject(o, "max_us", j->max_us);
+}
+
+static void add_sender(cJSON *root) {
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  tx_counts_t n = s_tx.n;
+  cJSON *o = cJSON_AddObjectToObject(root, "sender");
+  char id[8];
+  snprintf(id, sizeof(id), "%04x", s_tx.stream_id);
+  cJSON_AddStringToObject(o, "stream_id", id);
+  cJSON_AddNumberToObject(o, "copies", s_tx.copies);
+  cJSON_AddNumberToObject(o, "spacing_ms", s_tx.spacing_ms);
+  cJSON_AddNumberToObject(o, "rate", s_tx.rate_mbps);
+  cJSON_AddStringToObject(o, "rate_result", esp_err_to_name(s_tx.rate_err));
+  cJSON_AddNumberToObject(o, "pcm_slots", s_tx.pcm_slots);
+  cJSON_AddNumberToObject(o, "pcm_frame_ms", s_tx.pcm_frame_ms);
+  cJSON_AddBoolToObject(o, "pcm_running", s_tx.pcm_running);
+  cJSON_AddNumberToObject(o, "run_s",
+                          (double)(esp_timer_get_time() - s_tx.run_start_us) /
+                              1000000.0);
+  cJSON_AddNumberToObject(o, "usb_bursts", s_tx.parser->bursts);
+  cJSON_AddNumberToObject(o, "usb_oversized", s_tx.parser->oversized);
+  xSemaphoreGive(s_tx.lock);
+
+  cJSON_AddNumberToObject(o, "usb_other", n.bursts_other);
+  cJSON_AddNumberToObject(o, "ac3_ok", n.ac3_ok);
+  cJSON_AddNumberToObject(o, "ac3_crc_fail", n.ac3_crc_fail);
+  cJSON_AddNumberToObject(o, "ac3_kbps", n.ac3_kbps);
+  cJSON_AddNumberToObject(o, "frames_queued", n.frames_queued);
+  cJSON_AddNumberToObject(o, "frames_sent", n.frames_sent);
+  cJSON_AddNumberToObject(o, "packets_sent", n.packets_sent);
+  cJSON_AddNumberToObject(o, "send_no_mem", n.send_no_mem);
+  cJSON_AddNumberToObject(o, "send_err", n.send_err);
+  cJSON_AddNumberToObject(o, "send_cb_fail", n.send_cb_fail);
+  cJSON_AddNumberToObject(o, "overflow", n.overflow);
+  cJSON_AddNumberToObject(o, "active_max", n.active_max);
+  cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
+}
+
+static void add_listener(cJSON *root) {
+  xSemaphoreTake(s_rx.lock, portMAX_DELAY);
+  lt_rx_stats_t st = s_rx.rx->stats;
+  rx_extra_t x = s_rx.x;
+  bool started = s_rx.rx->started;
+  bool decode = s_rx.decode;
+  xSemaphoreGive(s_rx.lock);
+
+  cJSON *o = cJSON_AddObjectToObject(root, "listener");
+  cJSON_AddBoolToObject(o, "receiving", started);
+  cJSON_AddNumberToObject(o, "bad_packets", st.bad_packets);
+  if (!started) {
+    return;
+  }
+  char text[20];
+  snprintf(text, sizeof(text), "%04x", st.stream_id);
+  cJSON_AddStringToObject(o, "stream_id", text);
+  snprintf(text, sizeof(text), MACSTR, MAC2STR(x.sender));
+  cJSON_AddStringToObject(o, "sender", text);
+  cJSON_AddStringToObject(o, "format",
+                          st.format == LT_FORMAT_AC3 ? "ac3" : "pattern");
+  cJSON_AddNumberToObject(o, "streams", st.streams);
+  cJSON_AddNumberToObject(o, "copies", st.copy_count);
+  cJSON_AddNumberToObject(o, "spacing_ms", st.spacing_ms);
+  cJSON_AddNumberToObject(o, "rate", st.rate_mbps);
+  cJSON_AddNumberToObject(o, "frame_len", st.frame_len);
+  cJSON_AddNumberToObject(o, "run_s",
+                          (double)(x.last_us - x.first_us) / 1000000.0);
+  cJSON_AddNumberToObject(
+      o, "idle_s", (double)(esp_timer_get_time() - x.last_us) / 1000000.0);
+  cJSON_AddNumberToObject(o, "first_frame", st.first_frame_no);
+  cJSON_AddNumberToObject(o, "last_frame", st.last_frame_no);
+  cJSON_AddNumberToObject(o, "packets", st.packets);
+  cJSON_AddNumberToObject(o, "dup_packets", st.dup_packets);
+  cJSON_AddNumberToObject(o, "late_packets", st.late_packets);
+  cJSON_AddNumberToObject(o, "frames_first", st.frames_first);
+  cJSON_AddNumberToObject(o, "frames_recovered", st.frames_recovered);
+  cJSON_AddNumberToObject(o, "frames_lost", st.frames_lost);
+  cJSON_AddNumberToObject(o, "frames_partial", st.frames_partial);
+  add_hist(o, "done_by_copy", st.done_by_copy, LT_MAX_COPIES);
+  add_hist(o, "burst_hist", st.burst_hist, LT_BURST_BINS);
+  cJSON_AddNumberToObject(o, "burst_max", st.burst_max);
+  add_jitter(o, "jitter_radio", &st.jitter_mac);
+  add_jitter(o, "jitter_callback", &st.jitter_cb);
+  cJSON_AddNumberToObject(o, "callback_lag_min_us", x.cb_lag_min_us);
+  cJSON_AddNumberToObject(o, "callback_lag_max_us", x.cb_lag_max_us);
+  cJSON_AddNumberToObject(o, "rssi_min", st.rssi_min);
+  cJSON_AddNumberToObject(o, "rssi_max", st.rssi_max);
+  cJSON_AddNumberToObject(o, "rssi_avg",
+                          st.packets ? (double)st.rssi_sum / st.packets : 0.0);
+  cJSON_AddNumberToObject(o, "ac3_crc_fail", x.ac3_crc_fail);
+  cJSON_AddNumberToObject(o, "pattern_fail", x.pattern_fail);
+
+  cJSON *d = cJSON_AddObjectToObject(o, "decode");
+  cJSON_AddBoolToObject(d, "enabled", decode);
+  cJSON_AddNumberToObject(d, "frames", x.decoded);
+  cJSON_AddNumberToObject(d, "errors", x.decode_err);
+  cJSON_AddNumberToObject(d, "dropped", x.decode_dropped);
+  cJSON_AddNumberToObject(d, "max_us", x.decode_max_us);
+  double avg = x.decoded ? (double)x.decode_sum_us / x.decoded : 0.0;
+  cJSON_AddNumberToObject(d, "avg_us", avg);
+  // Of one core, at one frame every 32 ms.
+  cJSON_AddNumberToObject(d, "load_pct", avg * 100.0 / AC3_FRAME_US);
+}
+
+char *linktest_status_json(void) {
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddBoolToObject(root, "ready", s_ready);
+  if (s_ready) {
+    char mac[18];
+    wifi_get_mac_str(mac, sizeof(mac));
+    cJSON_AddStringToObject(root, "mac", mac);
+    uint8_t channel = 0;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&channel, &second);
+    cJSON_AddNumberToObject(root, "channel", channel);
+    cJSON_AddBoolToObject(root, "wifi_connected", wifi_is_connected());
+    uint32_t version = 0;
+    esp_now_get_version(&version);
+    cJSON_AddNumberToObject(root, "espnow_version", version);
+    cJSON_AddNumberToObject(root, "uptime_s",
+                            (double)esp_timer_get_time() / 1000000.0);
+    add_sender(root);
+    add_listener(root);
+  }
+  char *text = cJSON_PrintUnformatted(root);
+  cJSON_Delete(root);
+  return text;
+}
+
+// ============================================================================
+// UART console, for a sender that is not on Wi-Fi
+// ============================================================================
+
+#ifdef LINKTEST_CONSOLE
+// "lt" prints the status; "lt copies=3 spacing_ms=5" changes settings and
+// starts a new run.
+static int console_lt(int argc, char **argv) {
+  for (int i = 1; i < argc; i++) {
+    char *eq = strchr(argv[i], '=');
+    if (eq == NULL) {
+      printf("expected key=value, got %s\n", argv[i]);
+      return 1;
+    }
+    *eq = '\0';
+    esp_err_t err = linktest_set(argv[i], atoi(eq + 1));
+    if (err != ESP_OK) {
+      printf("%s: %s\n", argv[i], esp_err_to_name(err));
+      return 1;
+    }
+  }
+  if (argc > 1) {
+    linktest_apply();
+  }
+  char *text = linktest_status_json();
+  if (text != NULL) {
+    printf("%s\n", text);
+    free(text);
+  }
+  return 0;
+}
+
+static void console_start(void) {
+  esp_console_repl_t *repl = NULL;
+  esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+  repl_config.prompt = "lt>";
+  esp_console_dev_uart_config_t uart_config =
+      ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+  const esp_console_cmd_t cmd = {
+      .command = "lt",
+      .help = "Link test: status, or key=value settings",
+      .func = console_lt,
+  };
+  if (esp_console_new_repl_uart(&uart_config, &repl_config, &repl) != ESP_OK ||
+      esp_console_cmd_register(&cmd) != ESP_OK ||
+      esp_console_start_repl(repl) != ESP_OK) {
+    ESP_LOGW(TAG, "No UART console for the link test");
+  }
+}
+#endif
+
+// ============================================================================
+// Start
+// ============================================================================
+
+esp_err_t linktest_init(void) {
+  if (s_ready) {
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  s_tx.lock = xSemaphoreCreateMutex();
+  s_rx.lock = xSemaphoreCreateMutex();
+  s_tx.parser = alloc_big(sizeof(*s_tx.parser));
+  s_rx.rx = alloc_big(sizeof(*s_rx.rx));
+  s_rx.jobs = xQueueCreate(DECODE_POOL, sizeof(decode_job_t));
+  s_rx.free_bufs = xQueueCreate(DECODE_POOL, sizeof(uint8_t));
+  bool ok = s_tx.lock != NULL && s_rx.lock != NULL && s_tx.parser != NULL &&
+            s_rx.rx != NULL && s_rx.jobs != NULL && s_rx.free_bufs != NULL;
+  for (int i = 0; ok && i < TX_POOL; i++) {
+    s_tx.rec[i].data = alloc_big(LT_MAX_FRAME);
+    ok = s_tx.rec[i].data != NULL;
+  }
+  for (uint8_t i = 0; ok && i < DECODE_POOL; i++) {
+    s_rx.bufs[i] = alloc_big(LT_MAX_FRAME);
+    ok = s_rx.bufs[i] != NULL;
+    if (ok) {
+      xQueueSend(s_rx.free_bufs, &i, 0);
+    }
+  }
+  if (!ok) {
+    ESP_LOGE(TAG, "No memory for the link test");
+    return ESP_ERR_NO_MEM;
+  }
+  iec61937_init(s_tx.parser, on_burst, NULL);
+  lt_rx_init(s_rx.rx, on_frame, NULL);
+  s_rx.decode = true;
+
+  // A radio that sleeps between beacons would sleep through frames.
+  esp_wifi_set_ps(WIFI_PS_NONE);
+
+  esp_err_t err = esp_now_init();
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "esp_now_init failed: %s", esp_err_to_name(err));
+    return err;
+  }
+  esp_now_peer_info_t peer = {.channel = 0, .ifidx = WIFI_IF_STA};
+  memcpy(peer.peer_addr, BROADCAST, ESP_NOW_ETH_ALEN);
+  err = esp_now_add_peer(&peer);
+  if (err == ESP_OK) {
+    err = esp_now_register_recv_cb(on_recv);
+  }
+  if (err == ESP_OK) {
+    err = esp_now_register_send_cb(on_sent);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "ESP-NOW setup failed: %s", esp_err_to_name(err));
+    esp_now_deinit();
+    return err;
+  }
+
+  s_tx.copies = 2;
+  s_tx.spacing_ms = 5;
+  s_tx.rate_mbps = 24;
+  s_tx.pcm_slots = 2;
+  s_tx.pcm_frame_ms = 2;
+  s_tx.pcm_request = -1;
+  s_tx.rate_err = apply_rate(s_tx.rate_mbps);
+  new_run();
+
+  if (xTaskCreatePinnedToCore(sender_task, "lt_send", SENDER_TASK_STACK, NULL,
+                              SENDER_TASK_PRIO, &s_tx.task,
+                              TASK_CORE) != pdPASS ||
+      xTaskCreatePinnedToCore(decode_task, "lt_decode", DECODE_TASK_STACK, NULL,
+                              DECODE_TASK_PRIO, NULL, TASK_CORE) != pdPASS) {
+    ESP_LOGE(TAG, "Failed to create the link test's tasks");
+    return ESP_ERR_NO_MEM;
+  }
+  const esp_timer_create_args_t tick = {.callback = tick_cb, .name = "lt_tick"};
+  esp_timer_handle_t timer = NULL;
+  err = esp_timer_create(&tick, &timer);
+  if (err == ESP_OK) {
+    err = esp_timer_start_periodic(timer, 1000);
+  }
+  if (err != ESP_OK) {
+    ESP_LOGE(TAG, "Link test timer failed: %s", esp_err_to_name(err));
+    return err;
+  }
+
+  s_ready = true;
+#ifdef LINKTEST_CONSOLE
+  console_start();
+#endif
+  uint32_t version = 0;
+  esp_now_get_version(&version);
+  ESP_LOGI(TAG, "Link test ready: ESP-NOW v%" PRIu32 ", %u Mbps (%s)", version,
+           s_tx.rate_mbps, esp_err_to_name(s_tx.rate_err));
+  return ESP_OK;
+}

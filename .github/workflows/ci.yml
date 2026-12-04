@@ -85,6 +85,9 @@ jobs:
       - name: Test the realtime stream's resend requests
         run: python3 tests/rtp_resend/run.py
 
+      - name: Test the ESP-NOW link test's parsing and loss counting
+        run: python3 tests/linktest/run.py
+
       - name: Test AirPlay device names in binary plists
         run: python3 tests/bplist/run.py
 

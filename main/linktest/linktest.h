@@ -1,0 +1,47 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "esp_err.h"
+#include <stddef.h>
+#include <stdint.h>
+
+/**
+ * ESP-NOW link test (CONFIG_LINK_TEST): relays the AC-3 frames a USB host
+ * sends in passthrough, or a synthetic stand-in for PCM, to other boards by
+ * ESP-NOW broadcast and counts what arrives. Test firmware, not a feature:
+ * see docs/features/link-test.md.
+ *
+ * Every board listens. A board becomes the sender when its USB host sends
+ * IEC 61937 bursts, or when it is told to start a PCM run.
+ */
+
+/** Start ESP-NOW and the test's tasks. Wi-Fi must already be started. */
+esp_err_t linktest_init(void);
+
+/**
+ * The USB host's 16-bit stereo stream, as it arrives. Called from the USB
+ * speaker task.
+ */
+void linktest_usb_feed(const uint8_t *data, size_t len);
+
+/** Everything the test has counted, as JSON. The caller frees it. */
+char *linktest_status_json(void);
+
+/**
+ * Change one setting; linktest_apply() then starts a new run with them.
+ * ESP_ERR_NOT_FOUND for a key that does not exist, ESP_ERR_INVALID_ARG for
+ * a value out of range.
+ *
+ *   copies        1-4   times each frame is sent
+ *   spacing_ms    0-30  gap between those copies
+ *   rate          1, 6, 9, 12, 18, 24, 36, 48 or 54 Mbps
+ *   decode        0/1   decode received AC-3 to measure the load
+ *   channel       1-13  only while not joined to an access point
+ *   pcm_slots     1-6   mono 48 kHz 16-bit channels in a PCM run's frames
+ *   pcm_frame_ms  2-5   length of those frames
+ *   pcm_seconds   start a PCM run of this length; 0 stops one
+ *   reset         1     zero this board's listener counts
+ */
+esp_err_t linktest_set(const char *key, int value);
+void linktest_apply(void);

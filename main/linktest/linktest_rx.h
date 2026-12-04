@@ -1,0 +1,101 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include "linktest_proto.h"
+
+/**
+ * The listener's side of the link test: puts frames back together from the
+ * first good copy of each fragment and keeps the loss, burst, jitter and
+ * signal-strength counts.
+ *
+ * No ESP-IDF dependencies.
+ */
+
+/** Frames kept open at once; a frame is given up on when it leaves. */
+#define LT_RX_WINDOW 8
+
+/** Loss bursts of 1, 2, 3, 4, 5-8 and 9 or more frames in a row. */
+#define LT_BURST_BINS 6
+/** |jitter| under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest. */
+#define LT_JITTER_BINS 9
+
+typedef struct {
+  uint32_t hist[LT_JITTER_BINS];
+  uint32_t max_us;
+} lt_jitter_t;
+
+typedef struct {
+  uint32_t streams; /**< runs seen; the counts below are the latest run's */
+  uint16_t stream_id;
+  uint8_t format;
+  uint8_t copy_count;
+  uint8_t rate_mbps;
+  uint8_t spacing_ms;
+  uint16_t frame_len;
+  uint32_t first_frame_no;
+  uint32_t last_frame_no;
+
+  uint32_t packets;      /**< valid packets of this run */
+  uint32_t bad_packets;  /**< not ours, or malformed */
+  uint32_t dup_packets;  /**< copies of a fragment already held */
+  uint32_t late_packets; /**< for a frame already given up on */
+
+  uint32_t frames_first;     /**< complete from first copies alone */
+  uint32_t frames_recovered; /**< complete, needing at least one repeat */
+  uint32_t frames_lost;      /**< never completed */
+  uint32_t frames_partial;   /**< of those lost, some fragments did arrive */
+  /** Complete frames by the latest copy they needed. */
+  uint32_t done_by_copy[LT_MAX_COPIES];
+
+  uint32_t burst_hist[LT_BURST_BINS];
+  uint32_t burst_max;
+
+  /** Interarrival jitter against the sender's own send times. */
+  lt_jitter_t jitter_mac; /**< by the radio's receive timestamp */
+  lt_jitter_t jitter_cb;  /**< by the clock read in the receive callback */
+
+  int8_t rssi_min;
+  int8_t rssi_max;
+  int32_t rssi_sum; /**< over `packets` */
+} lt_rx_stats_t;
+
+/** A frame is whole. `h` is the header of the packet that completed it. */
+typedef void (*lt_rx_frame_cb_t)(void *ctx, const lt_header_t *h,
+                                 const uint8_t *frame, size_t len);
+
+typedef struct {
+  uint32_t frame_no;
+  uint16_t frame_len;
+  uint8_t have;     /**< bit per fragment held */
+  uint8_t max_copy; /**< latest copy used so far */
+  bool active;
+  bool done;
+  uint8_t data[LT_MAX_FRAME];
+} lt_rx_slot_t;
+
+typedef struct {
+  lt_rx_frame_cb_t cb;
+  void *ctx;
+  bool started;
+  uint32_t base; /**< oldest frame number still open */
+  uint32_t cur_burst;
+  bool have_prev;
+  uint32_t prev_tx_us;
+  uint32_t prev_mac_us;
+  uint32_t prev_cb_us;
+  lt_rx_stats_t stats;
+  lt_rx_slot_t slots[LT_RX_WINDOW];
+} lt_rx_t;
+
+void lt_rx_init(lt_rx_t *rx, lt_rx_frame_cb_t cb, void *ctx);
+
+/** Zero the counts and forget the open frames; the next packet starts over. */
+void lt_rx_reset(lt_rx_t *rx);
+
+/**
+ * Take one received packet. `mac_us` is the radio's receive timestamp and
+ * `cb_us` the clock as the callback ran, both in microseconds.
+ */
+void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
+                  uint32_t cb_us, int8_t rssi);

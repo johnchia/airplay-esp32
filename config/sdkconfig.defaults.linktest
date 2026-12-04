@@ -1,0 +1,9 @@
+# ESP-NOW link test (test firmware; see docs/features/link-test.md).
+#
+# Layer this last on a board's own defaults, e.g.
+#   -DSDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.<board>;config/sdkconfig.defaults.linktest"
+# and, for the board that relays a USB host's AC-3, after
+# config/sdkconfig.defaults.uac as well. USB audio is not played in such a
+# build.
+
+CONFIG_LINK_TEST=y

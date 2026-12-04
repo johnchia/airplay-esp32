@@ -1,0 +1,428 @@
+// SPDX-FileCopyrightText: 2026 airplay-esp32 contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/* Host tests for main/linktest: the IEC 61937 burst parser and the AC-3
+ * checksums against FFmpeg's output, the packet header, and the listener's
+ * reassembly and loss counting through chosen losses. */
+
+#include "ac3_frame.h"
+#include "iec61937.h"
+#include "linktest_proto.h"
+#include "linktest_rx.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int failures;
+
+#define CHECK(cond, ...)                            \
+  do {                                              \
+    if (!(cond)) {                                  \
+      failures++;                                   \
+      printf("  FAIL %s:%d: ", __FILE__, __LINE__); \
+      printf(__VA_ARGS__);                          \
+      printf("\n");                                 \
+    }                                               \
+  } while (0)
+
+static uint8_t *load(const char *dir, const char *name, size_t *len) {
+  char path[1024];
+  snprintf(path, sizeof(path), "%s/%s", dir, name);
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    printf("cannot open %s\n", path);
+    exit(2);
+  }
+  fseek(f, 0, SEEK_END);
+  *len = (size_t)ftell(f);
+  fseek(f, 0, SEEK_SET);
+  uint8_t *buf = malloc(*len);
+  if (fread(buf, 1, *len, f) != *len) {
+    printf("cannot read %s\n", path);
+    exit(2);
+  }
+  fclose(f);
+  return buf;
+}
+
+// ---------------------------------------------------------------------------
+// AC-3 frames
+// ---------------------------------------------------------------------------
+
+static void test_ac3(const char *dir, const char *name, unsigned kbps,
+                     unsigned frame_bytes) {
+  printf("AC-3 checksums, %s\n", name);
+  size_t len;
+  uint8_t *file = load(dir, name, &len);
+  unsigned frames = 0;
+  for (size_t off = 0; off < len;) {
+    ac3_frame_info_t info;
+    if (!ac3_frame_parse(file + off, len - off, &info)) {
+      CHECK(false, "no frame at %zu", off);
+      break;
+    }
+    CHECK(info.sample_rate == 48000, "rate %u", (unsigned)info.sample_rate);
+    CHECK(info.bitrate_kbps == kbps, "bitrate %u", info.bitrate_kbps);
+    CHECK(info.frame_bytes == frame_bytes, "size %u", info.frame_bytes);
+    CHECK(ac3_frame_check(file + off, info.frame_bytes), "frame %u fails",
+          frames);
+
+    // One wrong bit anywhere must show: in the part crc1 covers, and after.
+    size_t spots[] = {7, info.frame_bytes / 2, info.frame_bytes - 9};
+    for (size_t i = 0; i < 3; i++) {
+      file[off + spots[i]] ^= 0x10;
+      CHECK(!ac3_frame_check(file + off, info.frame_bytes),
+            "frame %u passes with byte %zu damaged", frames, spots[i]);
+      file[off + spots[i]] ^= 0x10;
+    }
+    CHECK(!ac3_frame_check(file + off, info.frame_bytes - 2),
+          "short frame passes");
+    off += info.frame_bytes;
+    frames++;
+  }
+  CHECK(frames == 4, "%u frames", frames);
+  free(file);
+}
+
+// ---------------------------------------------------------------------------
+// IEC 61937
+// ---------------------------------------------------------------------------
+
+typedef struct {
+  const uint8_t *want;
+  size_t want_len;
+  unsigned bursts;
+} burst_ctx_t;
+
+static void on_burst(void *ctx, uint8_t type, const uint8_t *payload,
+                     size_t len, uint64_t offset) {
+  burst_ctx_t *b = ctx;
+  CHECK(type == IEC61937_TYPE_AC3, "type %u", type);
+  CHECK(len == 1536, "payload %zu", len);
+  // FFmpeg repeats an AC-3 burst every 1536 stereo frames.
+  CHECK(offset == (uint64_t)b->bursts * 6144, "burst %u at %llu", b->bursts,
+        (unsigned long long)offset);
+  size_t at = (size_t)b->bursts * 1536;
+  CHECK(at + len <= b->want_len && memcmp(payload, b->want + at, len) == 0,
+        "burst %u differs from the file", b->bursts);
+  CHECK(ac3_frame_check(payload, len), "burst %u fails its checksums",
+        b->bursts);
+  b->bursts++;
+}
+
+static void test_iec61937(const char *dir) {
+  size_t ac3_len;
+  size_t spdif_len;
+  uint8_t *ac3 = load(dir, "fixture-384.ac3", &ac3_len);
+  uint8_t *spdif = load(dir, "fixture-384.spdif", &spdif_len);
+  iec61937_t *p = malloc(sizeof(*p));
+
+  // A byte at a time, a size that never lines up, and a 1 ms USB packet.
+  static const size_t chunks[] = {1, 7, 192, 5000};
+  for (size_t c = 0; c < 4; c++) {
+    printf("IEC 61937 bursts, %zu bytes at a time\n", chunks[c]);
+    burst_ctx_t ctx = {.want = ac3, .want_len = ac3_len};
+    iec61937_init(p, on_burst, &ctx);
+    for (size_t off = 0; off < spdif_len; off += chunks[c]) {
+      size_t n = spdif_len - off < chunks[c] ? spdif_len - off : chunks[c];
+      iec61937_feed(p, spdif + off, n);
+    }
+    CHECK(ctx.bursts == 4, "%u bursts", ctx.bursts);
+    CHECK(p->bursts == 4 && p->oversized == 0, "parser counts");
+  }
+
+  printf("IEC 61937 after a gap in the stream\n");
+  // 1 ms of the first burst never arrives: that frame fails its checksum or
+  // runs into the next preamble, and the parser is back in step afterwards.
+  unsigned good = 0;
+  iec61937_init(p, NULL, NULL);
+  iec61937_feed(p, spdif, 960);
+  iec61937_feed(p, spdif + 1152, 6144 - 1152);
+  for (unsigned b = 1; b < 4; b++) {
+    uint32_t before = p->bursts;
+    iec61937_feed(p, spdif + (size_t)b * 6144, 6144);
+    if (p->bursts == before + 1 && ac3_frame_check(p->payload, p->len)) {
+      good++;
+    }
+  }
+  CHECK(good >= 2, "%u good bursts after the gap", good);
+
+  printf("IEC 61937 oversized and plain PCM\n");
+  iec61937_init(p, NULL, NULL);
+  uint8_t big[8] = {0x72, 0xF8, 0x1F, 0x4E, 0x01, 0x00, 0xFF, 0xFF};
+  iec61937_feed(p, big, sizeof(big));
+  CHECK(p->oversized == 1 && p->want == 0, "oversized burst taken");
+  uint8_t pcm[4096];
+  for (size_t i = 0; i < sizeof(pcm); i++) {
+    pcm[i] = (uint8_t)(i * 31);
+  }
+  iec61937_feed(p, pcm, sizeof(pcm));
+  CHECK(p->bursts == 0, "burst found in PCM");
+
+  free(p);
+  free(ac3);
+  free(spdif);
+}
+
+// ---------------------------------------------------------------------------
+// Packet header
+// ---------------------------------------------------------------------------
+
+static size_t make_packet(uint8_t *pkt, const uint8_t *frame, size_t frame_len,
+                          uint32_t frame_no, unsigned frag, unsigned copy,
+                          unsigned copies, uint16_t stream, uint32_t tx_us) {
+  lt_header_t h = {
+      .format = LT_FORMAT_PATTERN,
+      .stream_id = stream,
+      .frag_idx = (uint8_t)frag,
+      .frag_count = (uint8_t)lt_frag_count(frame_len),
+      .frame_no = frame_no,
+      .frame_len = (uint16_t)frame_len,
+      .frag_off = (uint16_t)(frag * LT_MAX_FRAG),
+      .copy_idx = (uint8_t)copy,
+      .copy_count = (uint8_t)copies,
+      .rate_mbps = 24,
+      .spacing_ms = 5,
+      .tx_us = tx_us,
+      .frame_us = tx_us,
+  };
+  size_t n = frame_len - h.frag_off;
+  if (n > LT_MAX_FRAG) {
+    n = LT_MAX_FRAG;
+  }
+  lt_header_pack(&h, pkt);
+  memcpy(pkt + LT_HEADER_SIZE, frame + h.frag_off, n);
+  return LT_HEADER_SIZE + n;
+}
+
+static void test_header(void) {
+  printf("Packet header\n");
+  CHECK(lt_frag_count(1) == 1 && lt_frag_count(LT_MAX_FRAG) == 1 &&
+            lt_frag_count(LT_MAX_FRAG + 1) == 2 && lt_frag_count(2560) == 2 &&
+            lt_frag_count(LT_MAX_FRAME) == 3,
+        "fragment counts");
+
+  uint8_t frame[2560];
+  lt_pattern_fill(frame, sizeof(frame), 77);
+  CHECK(lt_pattern_check(frame, sizeof(frame), 77), "pattern");
+  CHECK(!lt_pattern_check(frame, sizeof(frame), 78), "pattern of another");
+  frame[1000] ^= 1;
+  CHECK(!lt_pattern_check(frame, sizeof(frame), 77), "damaged pattern");
+  frame[1000] ^= 1;
+
+  uint8_t pkt[LT_MAX_PACKET];
+  size_t len = make_packet(pkt, frame, sizeof(frame), 0x01020304, 1, 2, 3,
+                           0xBEEF, 0x90000000U);
+  CHECK(len == LT_HEADER_SIZE + 2560 - LT_MAX_FRAG, "length %zu", len);
+  lt_header_t h;
+  CHECK(lt_header_parse(pkt, len, &h), "parse");
+  CHECK(h.format == LT_FORMAT_PATTERN && h.stream_id == 0xBEEF &&
+            h.frag_idx == 1 && h.frag_count == 2 && h.frame_no == 0x01020304 &&
+            h.frame_len == 2560 && h.frag_off == LT_MAX_FRAG &&
+            h.copy_idx == 2 && h.copy_count == 3 && h.rate_mbps == 24 &&
+            h.spacing_ms == 5 && h.tx_us == 0x90000000U &&
+            h.frame_us == 0x90000000U,
+        "fields");
+
+  CHECK(!lt_header_parse(pkt, len - 1, &h), "short payload taken");
+  CHECK(!lt_header_parse(pkt, LT_HEADER_SIZE, &h), "empty payload taken");
+  uint8_t bad[LT_MAX_PACKET];
+  memcpy(bad, pkt, len);
+  bad[0] ^= 1;
+  CHECK(!lt_header_parse(bad, len, &h), "wrong magic taken");
+  memcpy(bad, pkt, len);
+  bad[2] = LT_VERSION + 1;
+  CHECK(!lt_header_parse(bad, len, &h), "wrong version taken");
+  memcpy(bad, pkt, len);
+  bad[6] = 2;
+  CHECK(!lt_header_parse(bad, len, &h), "fragment past the count taken");
+  memcpy(bad, pkt, len);
+  bad[16] = 3;
+  CHECK(!lt_header_parse(bad, len, &h), "copy past the count taken");
+  memcpy(bad, pkt, len);
+  bad[14] ^= 4;
+  CHECK(!lt_header_parse(bad, len, &h), "wrong offset taken");
+}
+
+// ---------------------------------------------------------------------------
+// Reassembly and counting
+// ---------------------------------------------------------------------------
+
+#define FRAME_LEN 2560 /* AC-3 at 640 kbps: two fragments */
+#define FRAME_US  32000
+
+static lt_rx_t *rx;
+static unsigned delivered;
+static unsigned delivered_bad;
+
+static void on_frame(void *ctx, const lt_header_t *h, const uint8_t *frame,
+                     size_t len) {
+  (void)ctx;
+  delivered++;
+  if (len != h->frame_len || !lt_pattern_check(frame, len, h->frame_no)) {
+    delivered_bad++;
+  }
+}
+
+// drop(frame, frag, copy) says whether that packet is lost on the way.
+typedef bool (*drop_fn_t)(uint32_t frame, unsigned frag, unsigned copy);
+
+static void send_frames(uint32_t first, uint32_t count, unsigned copies,
+                        uint16_t stream, drop_fn_t drop) {
+  uint8_t frame[FRAME_LEN];
+  uint8_t pkt[LT_MAX_PACKET];
+  for (uint32_t f = first; f < first + count; f++) {
+    lt_pattern_fill(frame, sizeof(frame), f);
+    for (unsigned copy = 0; copy < copies; copy++) {
+      for (unsigned frag = 0; frag < 2; frag++) {
+        if (drop != NULL && drop(f, frag, copy)) {
+          continue;
+        }
+        uint32_t t = f * FRAME_US + copy * 5000 + frag * 300;
+        size_t len = make_packet(pkt, frame, sizeof(frame), f, frag, copy,
+                                 copies, stream, t);
+        lt_rx_packet(rx, pkt, len, t + 1000, t + 1200, -50);
+      }
+    }
+  }
+}
+
+static bool drop_first_copy_of_10(uint32_t f, unsigned frag, unsigned copy) {
+  return f == 10 && frag == 1 && copy == 0;
+}
+
+static bool drop_needs_third(uint32_t f, unsigned frag, unsigned copy) {
+  // Frame 5 loses a different fragment from each of its first two copies.
+  return f == 5 && ((copy == 0 && frag == 0) || (copy == 1 && frag == 0) ||
+                    (copy == 0 && frag == 1));
+}
+
+static bool drop_bursts(uint32_t f, unsigned frag, unsigned copy) {
+  (void)copy;
+  // Lost outright: 20; 30-31; 40-49. Frame 60 loses one fragment only.
+  if (f == 20 || f == 30 || f == 31 || (f >= 40 && f < 50)) {
+    return true;
+  }
+  return f == 60 && frag == 0;
+}
+
+static void begin(void) {
+  lt_rx_init(rx, on_frame, NULL);
+  delivered = 0;
+  delivered_bad = 0;
+}
+
+static void test_rx(void) {
+  rx = malloc(sizeof(*rx));
+  lt_rx_stats_t *st = &rx->stats;
+
+  printf("Reassembly with nothing lost\n");
+  begin();
+  send_frames(0, 100, 3, 1, NULL);
+  CHECK(delivered == 100 && delivered_bad == 0, "%u delivered, %u bad",
+        delivered, delivered_bad);
+  CHECK(st->frames_first == 100 && st->frames_recovered == 0 &&
+            st->frames_lost == 0,
+        "first %u recovered %u lost %u", (unsigned)st->frames_first,
+        (unsigned)st->frames_recovered, (unsigned)st->frames_lost);
+  CHECK(st->packets == 600 && st->dup_packets == 400, "packets %u dup %u",
+        (unsigned)st->packets, (unsigned)st->dup_packets);
+  CHECK(st->done_by_copy[0] == 100, "done by copy");
+  CHECK(st->jitter_mac.max_us == 0 && st->jitter_mac.hist[0] == 599,
+        "jitter max %u", (unsigned)st->jitter_mac.max_us);
+  CHECK(st->rssi_min == -50 && st->rssi_max == -50 && st->rssi_sum == -50 * 600,
+        "rssi");
+  CHECK(st->copy_count == 3 && st->rate_mbps == 24 && st->frame_len == 2560,
+        "run settings");
+
+  printf("Reassembly from a repeat\n");
+  begin();
+  send_frames(0, 20, 2, 1, drop_first_copy_of_10);
+  CHECK(delivered == 20 && delivered_bad == 0, "%u delivered", delivered);
+  CHECK(st->frames_first == 19 && st->frames_recovered == 1 &&
+            st->frames_lost == 0 && st->done_by_copy[1] == 1,
+        "first %u recovered %u", (unsigned)st->frames_first,
+        (unsigned)st->frames_recovered);
+
+  printf("Reassembly across three copies\n");
+  begin();
+  send_frames(0, 10, 3, 1, drop_needs_third);
+  CHECK(delivered == 10 && delivered_bad == 0, "%u delivered", delivered);
+  CHECK(st->frames_recovered == 1 && st->done_by_copy[2] == 1,
+        "recovered %u by third %u", (unsigned)st->frames_recovered,
+        (unsigned)st->done_by_copy[2]);
+
+  printf("Losses and their bursts\n");
+  begin();
+  send_frames(0, 100, 2, 1, drop_bursts);
+  CHECK(delivered == 86 && delivered_bad == 0, "%u delivered", delivered);
+  CHECK(st->frames_lost == 14 && st->frames_partial == 1, "lost %u partial %u",
+        (unsigned)st->frames_lost, (unsigned)st->frames_partial);
+  CHECK(st->burst_hist[0] == 2 && st->burst_hist[1] == 1 &&
+            st->burst_hist[5] == 1 && st->burst_max == 10,
+        "bursts %u %u %u max %u", (unsigned)st->burst_hist[0],
+        (unsigned)st->burst_hist[1], (unsigned)st->burst_hist[5],
+        (unsigned)st->burst_max);
+  CHECK(st->first_frame_no == 0 && st->last_frame_no == 99, "frame range");
+
+  printf("A long outage\n");
+  begin();
+  send_frames(0, 10, 1, 1, NULL);
+  send_frames(5010, 10, 1, 1, NULL);
+  send_frames(5020, LT_RX_WINDOW, 1, 1, NULL);
+  CHECK(st->frames_lost == 5000 && st->burst_max == 5000 &&
+            st->burst_hist[5] == 1,
+        "lost %u max %u", (unsigned)st->frames_lost, (unsigned)st->burst_max);
+  CHECK(delivered == 20 + LT_RX_WINDOW, "%u delivered", delivered);
+
+  printf("A late packet and a new run\n");
+  begin();
+  send_frames(0, 30, 1, 1, NULL);
+  send_frames(3, 1, 1, 1, NULL);
+  CHECK(st->late_packets == 2 && delivered == 30, "late %u",
+        (unsigned)st->late_packets);
+  send_frames(1000, 5, 1, 2, NULL);
+  CHECK(st->streams == 2 && st->stream_id == 2 && st->frames_first == 5 &&
+            st->frames_lost == 0 && st->first_frame_no == 1000,
+        "new run: streams %u first %u lost %u", (unsigned)st->streams,
+        (unsigned)st->frames_first, (unsigned)st->frames_lost);
+
+  printf("Jitter and junk\n");
+  begin();
+  uint8_t frame[FRAME_LEN];
+  uint8_t pkt[LT_MAX_PACKET];
+  lt_pattern_fill(frame, sizeof(frame), 0);
+  size_t len = make_packet(pkt, frame, sizeof(frame), 0, 0, 0, 1, 1, 1000);
+  lt_rx_packet(rx, pkt, len, 5000, 5100, -40);
+  len = make_packet(pkt, frame, sizeof(frame), 0, 1, 0, 1, 1, 2000);
+  // Sent 1 ms after the first, heard 4 ms after it: 3 ms of jitter. The
+  // callback ran a further 9 ms late.
+  lt_rx_packet(rx, pkt, len, 9000, 18100, -70);
+  CHECK(st->jitter_mac.max_us == 3000 && st->jitter_mac.hist[4] == 1,
+        "radio jitter %u", (unsigned)st->jitter_mac.max_us);
+  CHECK(st->jitter_cb.max_us == 12000 && st->jitter_cb.hist[6] == 1,
+        "callback jitter %u", (unsigned)st->jitter_cb.max_us);
+  CHECK(st->rssi_min == -70 && st->rssi_max == -40, "rssi range");
+  CHECK(delivered == 1, "frame from two packets");
+  lt_rx_packet(rx, frame, 200, 0, 0, -40);
+  CHECK(st->bad_packets == 1 && st->packets == 2, "junk counted");
+
+  free(rx);
+}
+
+int main(int argc, char **argv) {
+  const char *dir = argc > 1 ? argv[1] : ".";
+  test_ac3(dir, "fixture-384.ac3", 384, 1536);
+  test_ac3(dir, "fixture-640.ac3", 640, 2560);
+  test_iec61937(dir);
+  test_header();
+  test_rx();
+  if (failures != 0) {
+    printf("%d FAILED\n", failures);
+    return 1;
+  }
+  printf("all passed\n");
+  return 0;
+}

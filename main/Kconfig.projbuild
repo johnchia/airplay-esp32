@@ -287,6 +287,21 @@ menu "Airplay ESP Configuration"
 
     endmenu
 
+    config LINK_TEST
+        bool "ESP-NOW link test (test firmware)"
+        default n
+        help
+            Measure how well ESP-NOW broadcast carries audio between boards:
+            frame loss, loss bursts, arrival jitter, signal strength and the
+            AC-3 decode load. See docs/features/link-test.md.
+
+            Every board built with this listens. A board that is also a USB
+            speaker (CONFIG_USB_AUDIO_SINK) relays the AC-3 frames its host
+            sends in passthrough, and its USB audio is NOT played: a
+            compressed stream played as PCM is full-scale noise.
+
+            Results are at /api/linktest. Not for release builds.
+
     menu "USB Audio Input"
         depends on IDF_TARGET_ESP32S3 || IDF_TARGET_ESP32S2 || IDF_TARGET_ESP32P4
 

@@ -1,0 +1,135 @@
+# ESP-NOW link test (test firmware)
+
+Test firmware, not a feature. It measures whether ESP-NOW broadcast can carry audio from
+one ESP32 to several others: how many frames are lost, how the losses bunch together, the
+arrival jitter, the signal strength, and how much of a core an AC-3 decode takes. Nothing
+is played.
+
+One board, the **sender**, takes a real AC-3 stream from a computer over USB and relays
+each frame as ESP-NOW packets. Up to six **listeners** put the frames back together, check
+them, decode them and count.
+
+!!! warning "USB audio is not played in a link-test build"
+
+    The host sends a compressed stream in passthrough. Played as PCM it is full-scale
+    noise, so a build with `CONFIG_LINK_TEST` never sends USB audio to the amplifier.
+    AirPlay still plays as usual.
+
+## Building
+
+Layer `config/sdkconfig.defaults.linktest` last on any board's defaults:
+
+```bash
+# A listener: any Wi-Fi board
+idf.py -B build-lt -DSDKCONFIG=build-lt/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.<board>;config/sdkconfig.defaults.linktest" build
+
+# The sender: a board that can be a USB speaker
+idf.py -B build-lt-uac -DSDKCONFIG=build-lt-uac/sdkconfig \
+  -DSDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.<board>;config/sdkconfig.defaults.uac;config/sdkconfig.defaults.linktest" build
+```
+
+Every board built this way listens. A board becomes the sender when its USB host sends
+AC-3, or when it is told to start a pattern run. It needs ESP-IDF 5.4 or later for
+ESP-NOW v2.0 and its 1,470-byte packets.
+
+ESP-NOW rides on the Wi-Fi driver, so a board running on Ethernet has no test.
+
+## Sending AC-3 from a computer
+
+The host must be bit-exact: 48 kHz, 16-bit stereo, volume at 100 %, no mixer or resampler
+in the path. On Linux:
+
+```bash
+ffmpeg -re -stream_loop -1 -i test.ac3 -c:a copy -f spdif - \
+  | aplay -D hw:<card> -f S16_LE -c 2 -r 48000
+```
+
+`aplay -l` lists the cards; the board shows up under its AirPlay name. The sender checks
+both checksums of every frame, so a host that alters the samples shows at once as
+`ac3_crc_fail` with `ac3_ok` staying at zero.
+
+## Watching a run
+
+Each board answers `GET /api/linktest` with its counts. `scripts/linktest_poll.py` asks
+every listener every few seconds, logs to CSV and prints a verdict:
+
+```bash
+scripts/linktest_poll.py --sender 192.168.1.50 \
+  --set copies=2 --set spacing_ms=5 --set rate=24 \
+  --minutes 60 --out run1.csv 192.168.1.51 192.168.1.52
+```
+
+A run passes when no listener lost a frame and the decode stayed under 50 % of a core.
+
+The boards stay on the home Wi-Fi while they are polled, so these runs are on the
+router's 2.4 GHz channel. That the polling works at all is a result too: it is the same
+coexistence a speaker needs if it stays on Wi-Fi while it plays.
+
+## Settings
+
+`POST /api/linktest` with a JSON object of any of these. Every change starts a new run:
+the sender picks a new stream id and every listener starts its counts again.
+
+| Key | Values | Meaning |
+|---|---|---|
+| `copies` | 1–4 | Times each frame is sent |
+| `spacing_ms` | 0–30 | Gap between those copies |
+| `rate` | 1, 6, 9, 12, 18, 24, 36, 48, 54 | PHY rate in Mbps. `rate_result` in the status says whether the radio accepted it |
+| `decode` | 0, 1 | Decode received AC-3 to measure the load (listener) |
+| `channel` | 1–13 | Radio channel, only while the board is not joined to an access point |
+| `pcm_slots` | 1–6 | Mono 48 kHz 16-bit channels in a pattern run's frames |
+| `pcm_frame_ms` | 2–5 | Length of those frames |
+| `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
+| `reset` | 1 | Zero this board's listener counts |
+
+The defaults are two copies 5 ms apart at 24 Mbps.
+
+A sender that is off Wi-Fi takes the same settings on its UART console: `lt` prints the
+status and `lt copies=3 rate=12` changes settings. A USB-speaker build has its console on
+UART0, since USB is the audio device.
+
+## Raw PCM limit
+
+A pattern run finds how much uncompressed audio the link carries. The sender generates
+frames of pseudo-random bytes the size of real PCM frames, and the listeners verify every
+byte. It needs no host:
+
+```bash
+scripts/linktest_poll.py --sender 192.168.1.50 \
+  --set pcm_slots=6 --set pcm_frame_ms=2 --set copies=1 --set rate=24 \
+  --set pcm_seconds=600 --minutes 10 192.168.1.51
+```
+
+Two slots stand for stereo PCM (1.54 Mbps), four for 3.1 and six for 5.1 (4.61 Mbps).
+On the sender, `send_no_mem`, `overflow` and `late_max_us` show when it can no longer
+keep up.
+
+## What a listener reports
+
+| Field | Meaning |
+|---|---|
+| `frames_first` | Frames complete from first copies alone |
+| `frames_recovered` | Frames that needed at least one repeat |
+| `frames_lost` | Frames that never completed. One lost AC-3 frame is a 32 ms dropout |
+| `frames_partial` | Of the lost, those of which some fragment did arrive |
+| `done_by_copy` | Complete frames by the latest copy they needed: first, second, third, fourth |
+| `burst_hist`, `burst_max` | Runs of 1, 2, 3, 4, 5–8 and 9 or more lost frames in a row, and the longest |
+| `jitter_radio` | Change in spacing between packets against the sender's own send times, by the radio's receive timestamp. Bins: under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest |
+| `jitter_callback` | The same by the clock read in the receive callback |
+| `callback_lag_min_us`, `callback_lag_max_us` | The callback's clock less the radio's timestamp |
+| `rssi_min`, `rssi_avg`, `rssi_max` | Signal strength in dBm |
+| `ac3_crc_fail`, `pattern_fail` | Complete frames whose contents were wrong |
+| `decode.load_pct` | Average AC-3 decode time as a share of one core. It is wall time, so it includes whatever pre-empted the decoder |
+
+The decoder is liba52, decoding all six channels of every frame and discarding them.
+
+A frame is given up on once eight later frames have started to arrive, so the last few
+frames of a run are not yet counted either way.
+
+## Limits
+
+- The counts live in RAM and a restart clears them.
+- A listener cannot yet leave the home Wi-Fi for a run and report afterwards, so runs on
+  a channel other than the router's need listeners with no stored network.
+- Alignment between listeners is not measured.

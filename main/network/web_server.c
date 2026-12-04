@@ -45,6 +45,9 @@
 #ifdef CONFIG_USB_AUDIO_SINK
 #include "usb_audio_sink.h"
 #endif
+#ifdef CONFIG_LINK_TEST
+#include "linktest.h"
+#endif
 #ifdef CONFIG_DAC_TAS58XX
 #include "dac_tas58xx.h"
 #endif
@@ -676,6 +679,52 @@ static bool json_int_in_range(const cJSON *v, int lo, int hi) {
   return cJSON_IsNumber(v) && v->valuedouble == (double)v->valueint &&
          v->valueint >= lo && v->valueint <= hi;
 }
+
+#ifdef CONFIG_LINK_TEST
+/* ESP-NOW link test: GET for the counts, POST {"copies":3,"rate":12} and the
+ * like to change settings and start a new run (see linktest_set). */
+static esp_err_t linktest_send_status(httpd_req_t *req) {
+  char *text = linktest_status_json();
+  if (text == NULL) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "out of memory");
+  }
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+  free(text);
+  return ESP_OK;
+}
+
+static esp_err_t linktest_get_handler(httpd_req_t *req) {
+  return linktest_send_status(req);
+}
+
+static esp_err_t linktest_post_handler(httpd_req_t *req) {
+  char *body = recv_body(req, 512);
+  cJSON *root = body ? cJSON_Parse(body) : NULL;
+  free(body);
+  if (!cJSON_IsObject(root)) {
+    cJSON_Delete(root);
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                               "expected a JSON object");
+  }
+  const cJSON *item = NULL;
+  cJSON_ArrayForEach(item, root) {
+    esp_err_t err = json_int_in_range(item, 0, 86400)
+                        ? linktest_set(item->string, item->valueint)
+                        : ESP_ERR_INVALID_ARG;
+    if (err != ESP_OK) {
+      char msg[96];
+      snprintf(msg, sizeof(msg), "%s: %s", item->string, esp_err_to_name(err));
+      cJSON_Delete(root);
+      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+    }
+  }
+  cJSON_Delete(root);
+  linktest_apply();
+  return linktest_send_status(req);
+}
+#endif
 
 static esp_err_t channel_mode_get_handler(httpd_req_t *req) {
   cJSON *json = cJSON_CreateObject();
@@ -3360,6 +3409,9 @@ esp_err_t web_server_start(uint16_t port) {
 #ifdef CONFIG_DAC_TAS57XX
   config.max_uri_handlers += 11; // tuning page + HF1/HF3 get/post/commit/revert
 #endif
+#ifdef CONFIG_LINK_TEST
+  config.max_uri_handlers += 2; // link test get/post
+#endif
   config.max_resp_headers = 8;
 #ifdef CONFIG_SENDSPIN_OPUS
   /* libopus keeps its CELT scratch on the stack: measured peak is 11.7 KB at
@@ -3658,6 +3710,17 @@ esp_err_t web_server_start(uint16_t port) {
                                   .handler = dac_diag_get_handler};
   register_uri(&dac_diag_get_uri);
 #endif
+#endif
+
+#ifdef CONFIG_LINK_TEST
+  httpd_uri_t linktest_get_uri = {.uri = "/api/linktest",
+                                  .method = HTTP_GET,
+                                  .handler = linktest_get_handler};
+  register_uri(&linktest_get_uri);
+  httpd_uri_t linktest_post_uri = {.uri = "/api/linktest",
+                                   .method = HTTP_POST,
+                                   .handler = linktest_post_handler};
+  register_uri(&linktest_post_uri);
 #endif
 
 #ifdef CONFIG_DAC_TAS57XX

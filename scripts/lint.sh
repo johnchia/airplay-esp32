@@ -63,10 +63,11 @@ PATH="$(dirname "$(command -v clang-tidy)"):$PATH"
 # Each config sets its own target; an inherited one (CI exports it) clashes.
 unset IDF_TARGET
 
-# Sources, minus vendored u8g2.
+# Sources, minus vendored u8g2 and liba52.
 sources() {
   find main components -path components/u8g2 -prune -o \
-    -path components/u8g2-hal-esp-idf -prune -o -name '*.c' -print | sort
+    -path components/u8g2-hal-esp-idf -prune -o \
+    -path components/liba52 -prune -o -name '*.c' -print | sort
 }
 
 if [ $# -gt 0 ]; then

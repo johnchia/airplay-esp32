@@ -31,6 +31,9 @@
 #include "freertos/ringbuf.h"
 #include "freertos/task.h"
 #include "usb_device_uac.h"
+#ifdef CONFIG_LINK_TEST
+#include "linktest.h"
+#endif
 
 #if CONFIG_USB_DEVICE_UAC_AS_PART
 #include "usb_desc_itf.h"
@@ -163,6 +166,13 @@ static esp_err_t uac_output_cb(uint8_t *buf, size_t len, void *cb_ctx) {
   if (ringbuf == NULL || len == 0) {
     return ESP_OK;
   }
+
+#ifdef CONFIG_LINK_TEST
+  // The link test's host sends a compressed stream in passthrough, which is
+  // full-scale noise as PCM, so nothing from USB is played in such a build.
+  linktest_usb_feed(buf, len);
+  return ESP_OK;
+#endif
 
   const int64_t now = esp_timer_get_time();
   if (len <= USB_BYTES_PER_MS) {
