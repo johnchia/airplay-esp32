@@ -152,8 +152,9 @@ def main():
             print(f"sender: {sender['ac3_ok']} AC-3 frames from USB "
                   f"({sender['ac3_kbps']} kbps), {sender['ac3_crc_fail']} "
                   f"failed their checksum, {sender['packets_sent']} packets "
-                  f"sent, {sender['send_no_mem']} + {sender['send_err']} "
-                  f"refused, {sender['overflow']} frames dropped, copies up "
+                  f"sent, {sender['send_no_mem']} retried, "
+                  f"{sender['send_gave_up']} + {sender['send_err']} not "
+                  f"sent, {sender['overflow']} frames dropped, copies up "
                   f"to {sender['late_max_us'] / 1000:.1f} ms late")
         except (OSError, ValueError, KeyError) as err:
             print(f"sender {args.sender}: no answer: {err}")

@@ -102,8 +102,9 @@ scripts/linktest_poll.py --sender 192.168.1.50 \
 ```
 
 Two slots stand for stereo PCM (1.54 Mbps), four for 3.1 and six for 5.1 (4.61 Mbps).
-On the sender, `send_no_mem`, `overflow` and `late_max_us` show when it can no longer
-keep up.
+On the sender, `send_no_mem` counts packets the radio had no buffer for and that were
+tried again a millisecond later. `send_gave_up`, `overflow` and `late_max_us` show when
+it can no longer keep up.
 
 ## What a listener reports
 

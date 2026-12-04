@@ -57,12 +57,14 @@ static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
 // 48 kHz, 16-bit, one channel.
 #define PCM_BYTES_PER_MS 96
 
-#define SENDER_TASK_STACK 4096
+#define SENDER_TASK_STACK 6144
 #define SENDER_TASK_PRIO  12
 #define DECODE_TASK_STACK 8192
 #define DECODE_TASK_PRIO  5
 #define DECODE_POOL       4
 #define AC3_FRAME_US      32000
+// A copy the radio has refused for this long is dropped, not sent stale.
+#define SEND_GIVE_UP_US 20000
 
 #if CONFIG_FREERTOS_UNICORE
 #define TASK_CORE 0
@@ -78,6 +80,7 @@ typedef struct {
   bool active;
   uint8_t format;
   uint8_t next_copy;
+  uint8_t next_frag; // of next_copy, when the radio refused the rest
   uint8_t copies;
   uint8_t spacing_ms;
   uint16_t len;
@@ -95,10 +98,14 @@ typedef struct {
   uint32_t frames_queued;
   uint32_t frames_sent; // every copy handed over
   uint32_t packets_sent;
-  uint32_t send_no_mem; // esp_now_send had no buffer: the sender is behind
-  uint32_t send_err;    // esp_now_send failed some other way
+  uint32_t send_no_mem;  // esp_now_send had no buffer; tried again later
+  uint32_t send_gave_up; // copies abandoned after waiting too long for one
+  uint32_t send_err;     // esp_now_send failed some other way
+  uint32_t send_cb_ok;
   uint32_t send_cb_fail;
-  uint32_t overflow; // frames dropped because the table was full
+  uint32_t send_cb_rate; // wifi_phy_rate_t the radio last reported using
+  uint32_t stalls;       // times the radio stopped confirming packets
+  uint32_t overflow;     // frames dropped because the table was full
   uint32_t active_max;
   uint32_t late_max_us; // longest a copy went out after it fell due
 } tx_counts_t;
@@ -248,6 +255,7 @@ static tx_rec_t *rec_alloc(void) {
   }
   found->active = true;
   found->next_copy = 0;
+  found->next_frag = 0;
   found->copies = s_tx.copies;
   found->spacing_ms = s_tx.spacing_ms;
   found->frame_no = s_tx.next_frame_no++;
@@ -255,8 +263,9 @@ static tx_rec_t *rec_alloc(void) {
   return found;
 }
 
-// Lock held. Send every fragment of the record's next copy.
-static void send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
+// Lock held. Send the fragments of the record's next copy. False if the
+// radio has no buffer free: the rest of the copy waits for the next tick.
+static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
   lt_header_t h = {
       .format = rec->format,
       .stream_id = s_tx.stream_id,
@@ -273,7 +282,9 @@ static void send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
   if (late > s_tx.n.late_max_us) {
     s_tx.n.late_max_us = late;
   }
-  for (unsigned frag = 0; frag < h.frag_count; frag++) {
+  bool give_up = late > SEND_GIVE_UP_US;
+  for (unsigned frag = rec->next_frag; frag < h.frag_count && !give_up;
+       frag++) {
     size_t off = (size_t)frag * LT_MAX_FRAG;
     size_t n = rec->len - off;
     if (n > LT_MAX_FRAG) {
@@ -289,10 +300,16 @@ static void send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
       s_tx.n.packets_sent++;
     } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
       s_tx.n.send_no_mem++;
+      rec->next_frag = (uint8_t)frag;
+      return false;
     } else {
       s_tx.n.send_err++;
     }
   }
+  if (give_up) {
+    s_tx.n.send_gave_up++;
+  }
+  rec->next_frag = 0;
   rec->next_copy++;
   if (rec->next_copy >= rec->copies) {
     rec->active = false;
@@ -300,6 +317,7 @@ static void send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
   } else {
     rec->due_us += (int64_t)rec->spacing_ms * 1000;
   }
+  return true;
 }
 
 // Lock held. Make the pattern frames that have fallen due.
@@ -327,6 +345,8 @@ static void pcm_generate(int64_t now) {
   }
 }
 
+static void watch_radio(int64_t now);
+
 static void sender_task(void *arg) {
   (void)arg;
   uint8_t *pkt = malloc(LT_MAX_PACKET);
@@ -340,14 +360,19 @@ static void sender_task(void *arg) {
     xSemaphoreTake(s_tx.lock, portMAX_DELAY);
     int64_t now = esp_timer_get_time();
     pcm_generate(now);
-    for (int i = 0; i < TX_POOL; i++) {
+    bool full = false;
+    for (int i = 0; i < TX_POOL && !full; i++) {
       tx_rec_t *rec = &s_tx.rec[i];
       // A spacing of zero sends the copies back to back.
       while (rec->active && rec->due_us <= now) {
-        send_copy(rec, pkt, now);
+        if (!send_copy(rec, pkt, now)) {
+          full = true;
+          break;
+        }
       }
     }
     xSemaphoreGive(s_tx.lock);
+    watch_radio(now);
   }
 }
 
@@ -360,11 +385,73 @@ static void tick_cb(void *arg) {
 
 static void on_sent(const esp_now_send_info_t *info,
                     esp_now_send_status_t status) {
-  (void)info;
-  if (status != ESP_NOW_SEND_SUCCESS) {
-    // A lone counter, read for display only.
+  // Lone counters, written here only.
+  if (status == ESP_NOW_SEND_SUCCESS) {
+    s_tx.n.send_cb_ok++;
+  } else {
     s_tx.n.send_cb_fail++;
   }
+  if (info != NULL) {
+    s_tx.n.send_cb_rate = (uint32_t)info->rate;
+  }
+}
+
+// Once a second on the sender task, lock not held. The radio has been seen
+// to stop sending and receiving while everything else carries on; this
+// catches the moment and prints what the driver knows.
+static void watch_radio(int64_t now) {
+  static int64_t next_us;
+  static uint32_t last_handed;
+  static uint32_t last_confirmed;
+  static bool stalled;
+  static int quiet_s;
+  if (now < next_us) {
+    return;
+  }
+  next_us = now + 1000000;
+
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  tx_counts_t n = s_tx.n;
+  bool running = s_tx.pcm_running;
+  xSemaphoreGive(s_tx.lock);
+  uint32_t handed = n.packets_sent + n.send_no_mem;
+  uint32_t confirmed = n.send_cb_ok + n.send_cb_fail;
+  bool trying = handed != last_handed;
+  bool moving = confirmed != last_confirmed;
+  // A new run zeroes the counts, which looks like movement: harmless.
+  last_handed = handed;
+  last_confirmed = confirmed;
+
+  if (running && ++quiet_s >= 5) {
+    quiet_s = 0;
+    ESP_LOGI(TAG,
+             "sent %" PRIu32 " confirmed %" PRIu32 " failed %" PRIu32
+             " no_mem %" PRIu32 " gave_up %" PRIu32 " rate %" PRIu32,
+             n.packets_sent, n.send_cb_ok, n.send_cb_fail, n.send_no_mem,
+             n.send_gave_up, n.send_cb_rate);
+  }
+  if (!trying || moving) {
+    if (stalled && moving) {
+      ESP_LOGW(TAG, "Radio is confirming packets again");
+    }
+    stalled = false;
+    return;
+  }
+  if (stalled) {
+    return;
+  }
+  stalled = true;
+  s_tx.n.stalls++;
+  uint8_t channel = 0;
+  wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+  esp_wifi_get_channel(&channel, &second);
+  ESP_LOGE(TAG,
+           "RADIO STALL: sent %" PRIu32 " confirmed %" PRIu32 " failed %" PRIu32
+           " no_mem %" PRIu32 " gave_up %" PRIu32 ", channel %u, wifi %s",
+           n.packets_sent, n.send_cb_ok, n.send_cb_fail, n.send_no_mem,
+           n.send_gave_up, channel,
+           wifi_is_connected() ? "connected" : "not connected");
+  esp_wifi_statis_dump(WIFI_STATIS_ALL);
 }
 
 // From iec61937_feed(), on the USB speaker task.
@@ -656,8 +743,12 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "frames_sent", n.frames_sent);
   cJSON_AddNumberToObject(o, "packets_sent", n.packets_sent);
   cJSON_AddNumberToObject(o, "send_no_mem", n.send_no_mem);
+  cJSON_AddNumberToObject(o, "send_gave_up", n.send_gave_up);
   cJSON_AddNumberToObject(o, "send_err", n.send_err);
+  cJSON_AddNumberToObject(o, "send_cb_ok", n.send_cb_ok);
   cJSON_AddNumberToObject(o, "send_cb_fail", n.send_cb_fail);
+  cJSON_AddNumberToObject(o, "send_cb_rate", n.send_cb_rate);
+  cJSON_AddNumberToObject(o, "stalls", n.stalls);
   cJSON_AddNumberToObject(o, "overflow", n.overflow);
   cJSON_AddNumberToObject(o, "active_max", n.active_max);
   cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
