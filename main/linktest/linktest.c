@@ -963,6 +963,9 @@ static void add_listener(cJSON *root) {
   }
   add_jitter(o, "jitter_radio", &st.jitter_mac);
   add_jitter(o, "jitter_callback", &st.jitter_cb);
+  cJSON *late = cJSON_AddObjectToObject(o, "lateness");
+  add_hist(late, "hist", st.lateness.hist, LT_LATE_BINS);
+  cJSON_AddNumberToObject(late, "max_us", st.lateness.max_us);
   cJSON_AddNumberToObject(o, "callback_lag_min_us", x.cb_lag_min_us);
   cJSON_AddNumberToObject(o, "callback_lag_max_us", x.cb_lag_max_us);
   cJSON_AddNumberToObject(o, "rssi_min", st.rssi_min);

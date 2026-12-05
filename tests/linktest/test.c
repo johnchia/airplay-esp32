@@ -419,6 +419,24 @@ static void test_rx(void) {
   lt_rx_packet(rx, frame, 200, 0, 0, -40);
   CHECK(st->bad_packets == 1 && st->packets == 2, "junk counted");
 
+  printf("Lateness\n");
+  begin();
+  // Three frames 32 ms apart. The first two take 4 ms to arrive; the third
+  // takes 26 ms, so it is 22 ms late.
+  static const uint32_t TRANSIT[3] = {4000, 4000, 26000};
+  for (uint32_t f = 0; f < 3; f++) {
+    uint32_t t = 0xFFFF0000U + f * 32000; // the sender's clock wraps
+    for (unsigned frag = 0; frag < 2; frag++) {
+      len = make_packet(pkt, frame, sizeof(frame), f, frag, 0, 1, 1, t);
+      uint32_t at = 500 + f * 32000 + TRANSIT[f];
+      lt_rx_packet(rx, pkt, len, at, at, -40);
+    }
+  }
+  CHECK(st->lateness.hist[0] == 2 && st->lateness.hist[5] == 1 &&
+            st->lateness.max_us == 22000,
+        "lateness max %u bins %u %u", (unsigned)st->lateness.max_us,
+        (unsigned)st->lateness.hist[0], (unsigned)st->lateness.hist[5]);
+
   free(rx);
 }
 

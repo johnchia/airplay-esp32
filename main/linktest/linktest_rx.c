@@ -8,6 +8,10 @@
 static const uint32_t JITTER_EDGES_US[LT_JITTER_BINS - 1] = {
     250, 500, 1000, 2000, 5000, 10000, 20000, 50000};
 
+static const uint32_t LATE_EDGES_US[LT_LATE_BINS - 1] = {
+    2000,  5000,  10000, 15000, 20000,  25000, 30000,
+    40000, 50000, 60000, 80000, 100000, 150000};
+
 void lt_rx_init(lt_rx_t *rx, lt_rx_frame_cb_t cb, void *ctx) {
   memset(rx, 0, sizeof(*rx));
   rx->cb = cb;
@@ -18,6 +22,8 @@ static void restart(lt_rx_t *rx, uint32_t streams) {
   rx->started = false;
   rx->cur_burst = 0;
   rx->have_prev = false;
+  rx->late_n = 0;
+  rx->late_have_prev = false;
   memset(&rx->stats, 0, sizeof(rx->stats));
   rx->stats.streams = streams;
   for (int i = 0; i < LT_RX_WINDOW; i++) {
@@ -88,6 +94,34 @@ static void jitter_add(lt_jitter_t *j, uint32_t rx_delta, uint32_t tx_delta) {
   j->hist[bin]++;
   if (mag > j->max_us) {
     j->max_us = mag;
+  }
+}
+
+// A frame is whole. Both clocks wrap and run apart, so the offsets are only
+// ever compared by their signed difference.
+static void late_add(lt_rx_t *rx, uint32_t frame_us) {
+  uint32_t d = rx->now_us - frame_us;
+  if (rx->late_n == 0 || (int32_t)(d - rx->late_min_cur) < 0) {
+    rx->late_min_cur = d;
+  }
+  uint32_t ref = rx->late_min_cur;
+  if (rx->late_have_prev && (int32_t)(rx->late_min_prev - ref) < 0) {
+    ref = rx->late_min_prev;
+  }
+  uint32_t late = d - ref;
+  lt_late_t *l = &rx->stats.lateness;
+  if (late > l->max_us) {
+    l->max_us = late;
+  }
+  int bin = 0;
+  while (bin < LT_LATE_BINS - 1 && late >= LATE_EDGES_US[bin]) {
+    bin++;
+  }
+  l->hist[bin]++;
+  if (++rx->late_n >= LT_LATE_WINDOW) {
+    rx->late_min_prev = rx->late_min_cur;
+    rx->late_have_prev = true;
+    rx->late_n = 0;
   }
 }
 
@@ -189,6 +223,7 @@ void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
     st->frames_recovered++;
   }
   st->done_by_copy[slot->max_copy]++;
+  late_add(rx, h.frame_us);
   if (rx->cb != NULL) {
     rx->cb(rx->ctx, &h, slot->data, slot->frame_len);
   }

@@ -20,6 +20,14 @@
 /** |jitter| under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest. */
 #define LT_JITTER_BINS 9
 
+/**
+ * Lateness of complete frames under 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80,
+ * 100 and 150 ms, then the rest.
+ */
+#define LT_LATE_BINS 14
+/** Complete frames per window of the lateness reference. */
+#define LT_LATE_WINDOW 1024
+
 /** Loss bursts kept with their place and time, newest overwriting oldest. */
 #define LT_BURST_LOG 8
 
@@ -33,6 +41,11 @@ typedef struct {
   uint32_t hist[LT_JITTER_BINS];
   uint32_t max_us;
 } lt_jitter_t;
+
+typedef struct {
+  uint32_t hist[LT_LATE_BINS];
+  uint32_t max_us;
+} lt_late_t;
 
 typedef struct {
   uint32_t streams; /**< runs seen; the counts below are the latest run's */
@@ -67,6 +80,15 @@ typedef struct {
   lt_jitter_t jitter_mac; /**< by the radio's receive timestamp */
   lt_jitter_t jitter_cb;  /**< by the clock read in the receive callback */
 
+  /**
+   * How long after its own time each frame became whole, against the
+   * quickest frame of the last one to two windows: what a playout buffer
+   * has to cover. The sender's lateness and the wait for repeats are in it;
+   * frames never completed are not. The reference follows the two boards'
+   * clocks as they drift apart.
+   */
+  lt_late_t lateness;
+
   int8_t rssi_min;
   int8_t rssi_max;
   int32_t rssi_sum; /**< over `packets` */
@@ -92,8 +114,12 @@ typedef struct {
   bool started;
   uint32_t base; /**< oldest frame number still open */
   uint32_t cur_burst;
-  uint32_t cur_first; /**< first frame of the burst now running */
-  uint32_t now_us;    /**< callback clock of the packet in hand */
+  uint32_t cur_first;     /**< first frame of the burst now running */
+  uint32_t now_us;        /**< callback clock of the packet in hand */
+  uint32_t late_n;        /**< complete frames in the window now filling */
+  bool late_have_prev;    /**< a full window came before it */
+  uint32_t late_min_cur;  /**< least (arrival - frame time) in this window */
+  uint32_t late_min_prev; /**< and in the one before */
   bool have_prev;
   uint32_t prev_tx_us;
   uint32_t prev_mac_us;
