@@ -29,6 +29,7 @@ with tempfile.TemporaryDirectory(prefix="linktest-tests-") as temporary:
         str(HERE / "test.c"), str(SRC / "iec61937.c"),
         str(SRC / "ac3_frame.c"), str(SRC / "linktest_proto.c"),
         str(SRC / "linktest_rx.c"),
+        str(SRC / "linktest_fec.c"),
         "-o", str(build / "test"),
     ]
     print("Link test host tests", flush=True)

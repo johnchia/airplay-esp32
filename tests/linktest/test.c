@@ -180,7 +180,6 @@ static size_t make_packet(uint8_t *pkt, const uint8_t *frame, size_t frame_len,
       .frag_count = (uint8_t)lt_frag_count(frame_len),
       .frame_no = frame_no,
       .frame_len = (uint16_t)frame_len,
-      .frag_off = (uint16_t)(frag * LT_MAX_FRAG),
       .copy_idx = (uint8_t)copy,
       .copy_count = (uint8_t)copies,
       .rate_mbps = 24,
@@ -188,12 +187,13 @@ static size_t make_packet(uint8_t *pkt, const uint8_t *frame, size_t frame_len,
       .tx_us = tx_us,
       .frame_us = tx_us,
   };
-  size_t n = frame_len - h.frag_off;
+  size_t off = frag * LT_MAX_FRAG;
+  size_t n = frame_len - off;
   if (n > LT_MAX_FRAG) {
     n = LT_MAX_FRAG;
   }
   lt_header_pack(&h, pkt);
-  memcpy(pkt + LT_HEADER_SIZE, frame + h.frag_off, n);
+  memcpy(pkt + LT_HEADER_SIZE, frame + off, n);
   return LT_HEADER_SIZE + n;
 }
 
@@ -436,8 +436,128 @@ static void test_rx(void) {
             st->lateness.max_us == 22000,
         "lateness max %u bins %u %u", (unsigned)st->lateness.max_us,
         (unsigned)st->lateness.hist[0], (unsigned)st->lateness.hist[5]);
+}
 
-  free(rx);
+// One shard of a frame, as the sender makes it.
+static size_t make_shard(uint8_t *pkt, const uint8_t *frame, size_t frame_len,
+                         uint32_t frame_no, unsigned k, unsigned m, unsigned i,
+                         uint32_t tx_us) {
+  lt_header_t h = {
+      .format = LT_FORMAT_PATTERN,
+      .stream_id = 9,
+      .frag_idx = (uint8_t)i,
+      .frag_count = (uint8_t)(k + m),
+      .frame_no = frame_no,
+      .frame_len = (uint16_t)frame_len,
+      .fec_k = (uint8_t)k,
+      .fec_m = (uint8_t)m,
+      .copy_count = 1,
+      .rate_mbps = 24,
+      .spacing_ms = 1,
+      .tx_us = tx_us,
+      .frame_us = tx_us,
+  };
+  size_t shard = lt_fec_shard_len(frame_len, k);
+  lt_header_pack(&h, pkt);
+  uint8_t *body = pkt + LT_HEADER_SIZE;
+  if (i < k) {
+    size_t off = i * shard;
+    size_t n = frame_len - off < shard ? frame_len - off : shard;
+    memcpy(body, frame + off, n);
+    memset(body + n, 0, shard - n);
+  } else {
+    lt_fec_parity(frame, frame_len, k, i - k, body);
+  }
+  return LT_HEADER_SIZE + shard;
+}
+
+static unsigned bits(unsigned x) {
+  unsigned n = 0;
+  for (; x != 0; x >>= 1) {
+    n += x & 1;
+  }
+  return n;
+}
+
+static void test_fec(void) {
+  printf("Erasure code: every way of losing shards\n");
+  // A length that does not divide, so the last shard is padded.
+  enum { LEN = 2561 };
+  static uint8_t frame[LEN];
+  uint8_t pkt[LT_MAX_PACKET];
+  lt_rx_stats_t *st = &rx->stats;
+  struct {
+    unsigned k, m;
+  } codes[] = {{4, 4}, {4, 6}, {2, 1}, {2, 3}, {8, 8}, {3, 0}};
+  for (unsigned c = 0; c < sizeof(codes) / sizeof(codes[0]); c++) {
+    unsigned k = codes[c].k;
+    unsigned m = codes[c].m;
+    unsigned n = k + m;
+    begin();
+    uint32_t f = 0;
+    unsigned whole = 0;
+    // `lost` has a bit for each shard that does not arrive. The 8 + 8 code
+    // has too many ways to try them all: every 37th will do.
+    for (unsigned lost = 0; lost < (1U << n); lost += n > 12 ? 37 : 1) {
+      lt_pattern_fill(frame, LEN, f);
+      for (unsigned i = 0; i < n; i++) {
+        if (lost & (1U << i)) {
+          continue;
+        }
+        uint32_t t = f * FRAME_US + i * 1000;
+        size_t len = make_shard(pkt, frame, LEN, f, k, m, i, t);
+        lt_rx_packet(rx, pkt, len, t + 1000, t + 1200, -50);
+      }
+      whole += bits(lost) <= m;
+      f++;
+    }
+    // Push the last frames out of the window so that they are counted.
+    for (unsigned extra = 0; extra < LT_RX_WINDOW; extra++, f++) {
+      lt_pattern_fill(frame, LEN, f);
+      for (unsigned i = 0; i < k; i++) {
+        size_t len = make_shard(pkt, frame, LEN, f, k, m, i, f * FRAME_US);
+        lt_rx_packet(rx, pkt, len, 0, 0, -50);
+      }
+      whole++;
+    }
+    CHECK(delivered == whole && delivered_bad == 0,
+          "%u + %u: %u delivered of %u, %u bad", k, m, delivered, whole,
+          delivered_bad);
+    CHECK(st->frames_lost == f - whole, "%u + %u: lost %u of %u", k, m,
+          (unsigned)st->frames_lost, (unsigned)(f - whole));
+  }
+
+  printf("Erasure code: what a frame needed\n");
+  begin();
+  for (uint32_t f = 0; f < 3; f++) {
+    lt_pattern_fill(frame, LEN, f);
+    for (unsigned i = 0; i < 8; i++) {
+      // Frame 1 loses shard 0 and frame 2 shards 1 and 3.
+      if ((f == 1 && i == 0) || (f == 2 && (i == 1 || i == 3))) {
+        continue;
+      }
+      size_t len = make_shard(pkt, frame, LEN, f, 4, 4, i, f * FRAME_US);
+      lt_rx_packet(rx, pkt, len, 0, 0, -50);
+    }
+  }
+  CHECK(st->done_at_shard[3] == 1 && st->done_at_shard[4] == 1 &&
+            st->done_at_shard[5] == 1 && st->frames_first == 1 &&
+            st->frames_recovered == 2 && st->dup_packets == 9,
+        "at shard 3/4/5: %u %u %u, dup %u", (unsigned)st->done_at_shard[3],
+        (unsigned)st->done_at_shard[4], (unsigned)st->done_at_shard[5],
+        (unsigned)st->dup_packets);
+
+  printf("Erasure code: headers that do not fit\n");
+  lt_header_t h;
+  size_t len = make_shard(pkt, frame, LEN, 0, 4, 4, 7, 0);
+  CHECK(lt_header_parse(pkt, len, &h) && h.fec_k == 4 && h.fec_m == 4,
+        "a good shard");
+  CHECK(!lt_header_parse(pkt, len - 1, &h), "a short shard");
+  pkt[6] = 8;
+  CHECK(!lt_header_parse(pkt, len, &h), "a shard number past the end");
+  pkt[6] = 7;
+  pkt[14] = 9;
+  CHECK(!lt_header_parse(pkt, len, &h), "too many data shards");
 }
 
 int main(int argc, char **argv) {
@@ -447,6 +567,8 @@ int main(int argc, char **argv) {
   test_iec61937(dir);
   test_header();
   test_rx();
+  test_fec();
+  free(rx);
   if (failures != 0) {
     printf("%d FAILED\n", failures);
     return 1;

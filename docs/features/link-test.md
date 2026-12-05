@@ -85,6 +85,10 @@ the sender picks a new stream id and every listener starts its counts again.
 | `standalone` | 0/1 | Leave the access point while a pattern run lasts, staying on its channel, and join again afterwards. The sender cannot be reached until the run ends |
 | `tx_lock` | 0/1 | Hold the Wi-Fi driver's own lock across each send, on unless turned off. It closes a race in the driver that leaves its transmit queue broken (ESP-IDF issues 18682 and 19269). `lock_max_us` and `lock_wait_max_us` in the status are the longest a send held the lock and waited for it |
 | `tx_raw` | 0/1 | Build the same frame by hand and send it with `esp_wifi_80211_tx()` instead of `esp_now_send()`. That call takes the driver's lock itself, so `tx_lock` does nothing while this is on. Listeners see no difference. |
+| `fec_data` | 0–8 | Use an erasure code instead of copies: each frame is cut into this many equal packets ("shards") and sent once, with `fec_parity` parity shards after them and `spacing_ms` between one shard and the next. 0 sends copies as before. A frame of 2,560 bytes in four shards makes 640-byte packets; a shard must fit one packet, so a long frame needs enough of them |
+| `fec_parity` | 0–8 | Parity shards per frame. Any `fec_data` of the shards sent rebuild the frame (Reed-Solomon), so this many may be lost |
+| `run_channel` | 0–13 | The channel a board moves to while it is off its access point; 0 stays on the access point's |
+| `away_s` | 0–86400 | Leave the access point for this many seconds and listen on `run_channel`, then join again. For a run on another channel: send the listeners away first, then start a `standalone` sender with the same `run_channel`. A board that is away cannot be reached; its counts are there when it returns |
 | `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
 | `reset` | 1 | Zero this board's listener counts |
@@ -126,6 +130,7 @@ nothing after a radio stall.
 | `done_by_copy` | Complete frames by the latest copy they needed: first, second, third, fourth |
 | `burst_hist`, `burst_max` | Runs of 1, 2, 3, 4, 5–8 and 9 or more lost frames in a row, and the longest |
 | `bursts`, `burst_longest` | The last eight loss bursts, newest first, and the longest: first frame lost, frames in a row, and seconds since it ended. The frame number places it on the sender's clock |
+| `done_at_shard` | With the erasure code: complete frames by the number, from 0, of the shard that completed them. Entry `fec_data` − 1 is frames that lost nothing; each entry after it is one more shard that had to be waited for |
 | `jitter_radio` | Change in spacing between packets against the sender's own send times, by the radio's receive timestamp. Bins: under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest |
 | `lateness` | How long after its own time each complete frame became whole, measured against the quickest frame of the last half minute to a minute: the delay a playout buffer has to cover. It includes the sender running late and the wait for a repeat; lost frames are not in it. Bins: under 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100 and 150 ms, then the rest |
 | `jitter_callback` | The same by the clock read in the receive callback |

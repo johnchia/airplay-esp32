@@ -30,7 +30,8 @@ void lt_header_pack(const lt_header_t *h, uint8_t out[LT_HEADER_SIZE]) {
   out[7] = h->frag_count;
   put32(out + 8, h->frame_no);
   put16(out + 12, h->frame_len);
-  put16(out + 14, h->frag_off);
+  out[14] = h->fec_k;
+  out[15] = h->fec_m;
   out[16] = h->copy_idx;
   out[17] = h->copy_count;
   out[18] = h->rate_mbps;
@@ -50,7 +51,8 @@ bool lt_header_parse(const uint8_t *pkt, size_t len, lt_header_t *h) {
   h->frag_count = pkt[7];
   h->frame_no = get32(pkt + 8);
   h->frame_len = get16(pkt + 12);
-  h->frag_off = get16(pkt + 14);
+  h->fec_k = pkt[14];
+  h->fec_m = pkt[15];
   h->copy_idx = pkt[16];
   h->copy_count = pkt[17];
   h->rate_mbps = pkt[18];
@@ -59,8 +61,18 @@ bool lt_header_parse(const uint8_t *pkt, size_t len, lt_header_t *h) {
   h->frame_us = get32(pkt + 24);
 
   size_t payload = len - LT_HEADER_SIZE;
-  if (h->frame_len == 0 || h->frame_len > LT_MAX_FRAME ||
-      h->frag_count != lt_frag_count(h->frame_len) ||
+  if (h->frame_len == 0 || h->frame_len > LT_MAX_FRAME) {
+    return false;
+  }
+  if (h->fec_k != 0) {
+    size_t shard = lt_fec_shard_len(h->frame_len, h->fec_k);
+    h->frag_off = 0;
+    return h->fec_k <= LT_FEC_MAX_DATA && h->fec_m <= LT_FEC_MAX_PARITY &&
+           h->frag_count == h->fec_k + h->fec_m &&
+           h->frag_idx < h->frag_count && h->copy_count == 1 &&
+           h->copy_idx == 0 && shard <= LT_MAX_FRAG && payload == shard;
+  }
+  if (h->frag_count != lt_frag_count(h->frame_len) ||
       h->frag_idx >= h->frag_count || h->copy_count == 0 ||
       h->copy_count > LT_MAX_COPIES || h->copy_idx >= h->copy_count) {
     return false;
@@ -71,7 +83,8 @@ bool lt_header_parse(const uint8_t *pkt, size_t len, lt_header_t *h) {
   if (want > LT_MAX_FRAG) {
     want = LT_MAX_FRAG;
   }
-  return h->frag_off == off && payload == want;
+  h->frag_off = (uint16_t)off;
+  return payload == want;
 }
 
 unsigned lt_frag_count(size_t frame_len) {

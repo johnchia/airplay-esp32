@@ -6,7 +6,8 @@
 
 /**
  * The listener's side of the link test: puts frames back together from the
- * first good copy of each fragment and keeps the loss, burst, jitter and
+ * first good copy of each fragment, or from the first shards to arrive when
+ * the erasure code is in use, and keeps the loss, burst, jitter and
  * signal-strength counts.
  *
  * No ESP-IDF dependencies.
@@ -52,6 +53,8 @@ typedef struct {
   uint16_t stream_id;
   uint8_t format;
   uint8_t copy_count;
+  uint8_t fec_k; /**< data and parity shards, 0 and 0 for plain copies */
+  uint8_t fec_m;
   uint8_t rate_mbps;
   uint8_t spacing_ms;
   uint16_t frame_len;
@@ -69,6 +72,12 @@ typedef struct {
   uint32_t frames_partial;   /**< of those lost, some fragments did arrive */
   /** Complete frames by the latest copy they needed. */
   uint32_t done_by_copy[LT_MAX_COPIES];
+  /**
+   * With the erasure code: complete frames by the number of the shard that
+   * completed them. Entry k-1 is frames that lost nothing; each one further
+   * on is one more shard that had to be waited for.
+   */
+  uint32_t done_at_shard[LT_FEC_MAX_DATA + LT_FEC_MAX_PARITY];
 
   uint32_t burst_hist[LT_BURST_BINS];
   uint32_t burst_max;
@@ -101,11 +110,14 @@ typedef void (*lt_rx_frame_cb_t)(void *ctx, const lt_header_t *h,
 typedef struct {
   uint32_t frame_no;
   uint16_t frame_len;
-  uint8_t have;     /**< bit per fragment held */
+  uint16_t have;    /**< bit per fragment or shard seen */
   uint8_t max_copy; /**< latest copy used so far */
+  uint8_t fec_k;
+  uint8_t got;                  /**< shards held, in the order they came */
+  uint8_t idx[LT_FEC_MAX_DATA]; /**< and which they are */
   bool active;
   bool done;
-  uint8_t data[LT_MAX_FRAME];
+  uint8_t data[LT_MAX_SHARDED];
 } lt_rx_slot_t;
 
 typedef struct {
@@ -126,6 +138,7 @@ typedef struct {
   uint32_t prev_cb_us;
   lt_rx_stats_t stats;
   lt_rx_slot_t slots[LT_RX_WINDOW];
+  uint8_t rebuilt[LT_MAX_SHARDED]; /**< a frame the erasure code gave back */
 } lt_rx_t;
 
 void lt_rx_init(lt_rx_t *rx, lt_rx_frame_cb_t cb, void *ctx);

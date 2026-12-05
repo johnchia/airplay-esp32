@@ -151,6 +151,8 @@ void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
   st->packets++;
   st->format = h.format;
   st->copy_count = h.copy_count;
+  st->fec_k = h.fec_k;
+  st->fec_m = h.fec_m;
   st->rate_mbps = h.rate_mbps;
   st->spacing_ms = h.spacing_ms;
   st->frame_len = h.frame_len;
@@ -201,10 +203,45 @@ void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
     slot->frame_len = h.frame_len;
     slot->have = 0;
     slot->max_copy = 0;
+    slot->fec_k = h.fec_k;
+    slot->got = 0;
   }
-  uint8_t bit = (uint8_t)(1U << h.frag_idx);
-  if (slot->done || (slot->have & bit) != 0 || slot->frame_len != h.frame_len) {
+  uint16_t bit = (uint16_t)(1U << h.frag_idx);
+  if (slot->done || (slot->have & bit) != 0 || slot->frame_len != h.frame_len ||
+      slot->fec_k != h.fec_k) {
     st->dup_packets++;
+    return;
+  }
+  if (h.fec_k != 0) {
+    // Any k shards will do, so the first k to arrive are the ones kept.
+    size_t shard = len - LT_HEADER_SIZE;
+    memcpy(slot->data + slot->got * shard, pkt + LT_HEADER_SIZE, shard);
+    slot->idx[slot->got++] = h.frag_idx;
+    slot->have |= bit;
+    if (slot->got < h.fec_k) {
+      return;
+    }
+    slot->done = true;
+    const uint8_t *frame = slot->data;
+    bool in_order = true;
+    for (unsigned i = 0; i < h.fec_k; i++) {
+      in_order = in_order && slot->idx[i] == i;
+    }
+    if (!in_order) {
+      // Cannot fail: the shards are k different ones, all in range.
+      lt_fec_decode(h.fec_k, slot->idx, slot->data, shard, rx->rebuilt);
+      frame = rx->rebuilt;
+    }
+    if (h.frag_idx == h.fec_k - 1) {
+      st->frames_first++;
+    } else {
+      st->frames_recovered++;
+    }
+    st->done_at_shard[h.frag_idx]++;
+    late_add(rx, h.frame_us);
+    if (rx->cb != NULL) {
+      rx->cb(rx->ctx, &h, frame, slot->frame_len);
+    }
     return;
   }
   memcpy(slot->data + h.frag_off, pkt + LT_HEADER_SIZE, len - LT_HEADER_SIZE);
@@ -212,7 +249,7 @@ void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
   if (h.copy_idx > slot->max_copy) {
     slot->max_copy = h.copy_idx;
   }
-  if (slot->have != (uint8_t)((1U << h.frag_count) - 1)) {
+  if (slot->have != (uint16_t)((1U << h.frag_count) - 1)) {
     return;
   }
 

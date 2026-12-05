@@ -45,6 +45,12 @@ char *linktest_status_json(void);
  *   standalone    0/1   leave the access point while a run lasts
  *   tx_lock       0/1   hold the Wi-Fi driver's lock across each send (on)
  *   tx_raw        0/1   send through esp_wifi_80211_tx, not esp_now_send
+ *   fec_data      0-8   erasure code: cut each frame into this many shards
+ *                       and send it once, spacing_ms between shards; 0 sends
+ *                       copies as before
+ *   fec_parity    0-8   parity shards added; any fec_data of the lot rebuild
+ *   run_channel   0-13  channel to use while off the access point; 0 its own
+ *   away_s        leave the access point for this long, to listen elsewhere
  *   diag_s        0-3600  print the Wi-Fi driver's counts this often in a run
  *   pcm_seconds   start a PCM run of this length; 0 stops one
  *   reset         1     zero this board's listener counts

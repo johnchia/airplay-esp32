@@ -65,6 +65,7 @@ static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
 #define AC3_FRAME_US      32000
 // A copy the radio has refused for this long is dropped, not sent stale.
 #define SEND_GIVE_UP_US 20000
+#define CHANNEL_MOVE_US 5000000
 
 #if CONFIG_FREERTOS_UNICORE
 #define TASK_CORE 0
@@ -83,6 +84,8 @@ typedef struct {
   uint8_t next_frag; // of next_copy, when the radio refused the rest
   uint8_t copies;
   uint8_t spacing_ms;
+  uint8_t fec_k; // data shards, 0 to send copies; next_copy counts shards
+  uint8_t fec_m;
   uint16_t len;
   uint32_t frame_no;
   uint32_t frame_us;
@@ -139,6 +142,10 @@ static struct {
   uint16_t diag_s;       // print the driver's counts this often in a run
   bool tx_lock;          // hold the driver's lock across esp_now_send
   bool tx_raw;           // send through esp_wifi_80211_tx instead
+  uint8_t fec_data;      // erasure code: data shards per frame, 0 for copies
+  uint8_t fec_parity;    // and parity shards
+  uint8_t run_channel;   // channel to use while off the access point, 0: its
+  int64_t away_until_us; // a listener's leave of absence ends then
 
   // The run.
   uint16_t stream_id;
@@ -293,6 +300,8 @@ static tx_rec_t *rec_alloc(void) {
   found->next_frag = 0;
   found->copies = s_tx.copies;
   found->spacing_ms = s_tx.spacing_ms;
+  found->fec_k = s_tx.fec_data;
+  found->fec_m = s_tx.fec_data != 0 ? s_tx.fec_parity : 0;
   found->frame_no = s_tx.next_frame_no++;
   s_tx.n.frames_queued++;
   return found;
@@ -427,9 +436,81 @@ static esp_err_t send_packet_now(const uint8_t *pkt, size_t len) {
   return err;
 }
 
+// Lock held. Send the record's next shard: the frame goes once, cut into
+// fec_k pieces with fec_m parity pieces after them, `spacing_ms` apart. False
+// if the radio has no buffer free: the shard waits for the next tick.
+static bool send_shard(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
+  unsigned total = (unsigned)rec->fec_k + rec->fec_m;
+  size_t shard = lt_fec_shard_len(rec->len, rec->fec_k);
+  unsigned i = rec->next_copy;
+  uint32_t late = (uint32_t)(now - rec->due_us);
+  if (late > s_tx.n.late_max_us) {
+    s_tx.n.late_max_us = late;
+  }
+  if (shard > LT_MAX_FRAG) {
+    // Too few shards for a frame this long.
+    s_tx.n.send_err++;
+    rec->active = false;
+    return true;
+  }
+  if (late > SEND_GIVE_UP_US) {
+    s_tx.n.send_gave_up++;
+  } else {
+    lt_header_t h = {
+        .format = rec->format,
+        .stream_id = s_tx.stream_id,
+        .frag_idx = (uint8_t)i,
+        .frag_count = (uint8_t)total,
+        .frame_no = rec->frame_no,
+        .frame_len = rec->len,
+        .fec_k = rec->fec_k,
+        .fec_m = rec->fec_m,
+        .copy_idx = 0,
+        .copy_count = 1,
+        .rate_mbps = s_tx.rate_mbps,
+        .spacing_ms = rec->spacing_ms,
+        .tx_us = (uint32_t)esp_timer_get_time(),
+        .frame_us = rec->frame_us,
+    };
+    lt_header_pack(&h, pkt);
+    uint8_t *body = pkt + LT_HEADER_SIZE;
+    if (i < rec->fec_k) {
+      size_t off = i * shard;
+      size_t n = off >= rec->len ? 0 : rec->len - off;
+      if (n > shard) {
+        n = shard;
+      }
+      memcpy(body, rec->data + off, n);
+      memset(body + n, 0, shard - n);
+    } else {
+      lt_fec_parity(rec->data, rec->len, rec->fec_k, i - rec->fec_k, body);
+    }
+    esp_err_t err = send_packet(pkt, LT_HEADER_SIZE + shard);
+    if (err == ESP_OK) {
+      s_tx.n.packets_sent++;
+    } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
+      s_tx.n.send_no_mem++;
+      return false;
+    } else {
+      s_tx.n.send_err++;
+    }
+  }
+  rec->next_copy++;
+  if (rec->next_copy >= total) {
+    rec->active = false;
+    s_tx.n.frames_sent++;
+  } else {
+    rec->due_us += (int64_t)rec->spacing_ms * 1000;
+  }
+  return true;
+}
+
 // Lock held. Send the fragments of the record's next copy. False if the
 // radio has no buffer free: the rest of the copy waits for the next tick.
 static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
+  if (rec->fec_k != 0) {
+    return send_shard(rec, pkt, now);
+  }
   lt_header_t h = {
       .format = rec->format,
       .stream_id = s_tx.stream_id,
@@ -585,16 +666,20 @@ static void on_raw_sent(const esp_80211_tx_info_t *info) {
 static void go_standalone(bool running) {
   static bool away;
   static uint8_t home_channel;
-  bool want = running && s_tx.standalone;
+  bool want =
+      (running && s_tx.standalone) || esp_timer_get_time() < s_tx.away_until_us;
   if (want && !away) {
     wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
     esp_wifi_get_channel(&home_channel, &second);
+    if (s_tx.run_channel != 0) {
+      // The check below moves the radio there once it has let go.
+      home_channel = s_tx.run_channel;
+    }
     wifi_hold_offline(true);
-    ESP_LOGI(TAG, "Left the access point for the run, staying on channel %u",
-             home_channel);
+    ESP_LOGI(TAG, "Left the access point, to be on channel %u", home_channel);
   } else if (!want && away) {
     wifi_hold_offline(false);
-    ESP_LOGI(TAG, "Run over: joining the access point again");
+    ESP_LOGI(TAG, "Joining the access point again");
   } else if (away && !wifi_is_connected()) {
     uint8_t channel = 0;
     wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
@@ -948,6 +1033,30 @@ esp_err_t linktest_set(const char *key, int value) {
     s_tx.tx_lock = value != 0;
   } else if (strcmp(key, "tx_raw") == 0) {
     s_tx.tx_raw = value != 0;
+  } else if (strcmp(key, "fec_data") == 0) {
+    if (value >= 0 && value <= LT_FEC_MAX_DATA) {
+      s_tx.fec_data = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "fec_parity") == 0) {
+    if (value >= 0 && value <= LT_FEC_MAX_PARITY) {
+      s_tx.fec_parity = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "run_channel") == 0) {
+    if (value >= 0 && value <= 13) {
+      s_tx.run_channel = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "away_s") == 0) {
+    if (value >= 0 && value <= 86400) {
+      s_tx.away_until_us = esp_timer_get_time() + (int64_t)value * 1000000;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
   } else if (strcmp(key, "diag_s") == 0) {
     if (value >= 0 && value <= 3600) {
       s_tx.diag_s = (uint16_t)value;
@@ -978,6 +1087,11 @@ void linktest_apply(void) {
     s_tx.pcm_running = true;
     s_tx.pcm_next_us = s_tx.run_start_us;
     s_tx.pcm_end_us = s_tx.run_start_us + (int64_t)s_tx.pcm_request * 1000000;
+    if (s_tx.standalone && s_tx.run_channel != 0) {
+      // Nothing goes out until the radio has had time to change channel.
+      s_tx.pcm_next_us += CHANNEL_MOVE_US;
+      s_tx.pcm_end_us += CHANNEL_MOVE_US;
+    }
     if (s_tx.pat_bytes != 0) {
       ESP_LOGI(TAG, "Pattern run: %u bytes every %u ms, %" PRId32 " s",
                s_tx.pat_bytes, s_tx.pat_period_ms, s_tx.pcm_request);
@@ -1062,6 +1176,9 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
   cJSON_AddNumberToObject(o, "tx_lock", s_tx.tx_lock);
   cJSON_AddNumberToObject(o, "tx_raw", s_tx.tx_raw);
+  cJSON_AddNumberToObject(o, "fec_data", s_tx.fec_data);
+  cJSON_AddNumberToObject(o, "fec_parity", s_tx.fec_parity);
+  cJSON_AddNumberToObject(o, "run_channel", s_tx.run_channel);
   cJSON_AddNumberToObject(o, "lock_max_us", n.lock_max_us);
   cJSON_AddNumberToObject(o, "lock_wait_max_us", n.lock_wait_max_us);
   cJSON *confirm = cJSON_AddObjectToObject(o, "confirm");
@@ -1109,6 +1226,9 @@ static void add_listener(cJSON *root) {
   cJSON_AddNumberToObject(o, "frames_lost", st.frames_lost);
   cJSON_AddNumberToObject(o, "frames_partial", st.frames_partial);
   add_hist(o, "done_by_copy", st.done_by_copy, LT_MAX_COPIES);
+  cJSON_AddNumberToObject(o, "fec_data", st.fec_k);
+  cJSON_AddNumberToObject(o, "fec_parity", st.fec_m);
+  add_hist(o, "done_at_shard", st.done_at_shard, st.fec_k + st.fec_m);
   add_hist(o, "burst_hist", st.burst_hist, LT_BURST_BINS);
   cJSON_AddNumberToObject(o, "burst_max", st.burst_max);
   // Newest first. A frame number places a burst on the sender's clock; the
