@@ -83,6 +83,7 @@ the sender picks a new stream id and every listener starts its counts again.
 | `pat_bytes` | 0–3840 | Frame size for a pattern run in place of the PCM size; 0 goes back to it |
 | `pat_period_ms` | 2–100 | How often such a frame is sent. 2,560 bytes every 32 ms puts the same packets on air as AC-3 at 640 kbps |
 | `standalone` | 0/1 | Leave the access point while a pattern run lasts, staying on its channel, and join again afterwards. The sender cannot be reached until the run ends |
+| `tx_lock` | 0/1 | Hold the Wi-Fi driver's own lock across each send, on unless turned off. It closes a race in the driver that leaves its transmit queue broken (ESP-IDF issues 18682 and 19269). `lock_max_us` and `lock_wait_max_us` in the status are the longest a send held the lock and waited for it |
 | `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
 | `reset` | 1 | Zero this board's listener counts |

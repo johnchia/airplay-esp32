@@ -107,7 +107,9 @@ typedef struct {
   uint32_t stalls;       // times the radio stopped confirming packets
   uint32_t overflow;     // frames dropped because the table was full
   uint32_t active_max;
-  uint32_t late_max_us; // longest a copy went out after it fell due
+  uint32_t late_max_us;      // longest a copy went out after it fell due
+  uint32_t lock_max_us;      // longest esp_now_send held the driver's lock
+  uint32_t lock_wait_max_us; // and longest it waited to get it
 } tx_counts_t;
 
 static struct {
@@ -127,6 +129,7 @@ static struct {
   esp_err_t rate_err;    // what esp_now_set_peer_rate_config answered
   bool standalone;       // leave the access point for the length of a run
   uint16_t diag_s;       // print the driver's counts this often in a run
+  bool tx_lock;          // hold the driver's lock across esp_now_send
 
   // The run.
   uint16_t stream_id;
@@ -267,6 +270,36 @@ static tx_rec_t *rec_alloc(void) {
   return found;
 }
 
+// The Wi-Fi driver's own lock, a recursive mutex made by esp_wifi_init(). The
+// ESP-NOW send path puts its packet on the driver's transmit queue without
+// it, while the Wi-Fi task takes packets off under it, so the two can leave
+// the queue broken: packets are accepted, never sent and never confirmed
+// (esp-idf issues 18682 and 19269). Holding it across the send closes that.
+// An internal symbol, so one to check again on every ESP-IDF update.
+extern void *g_wifi_global_lock;
+
+// Lock held (ours). esp_now_send(), under the driver's lock when asked for.
+static esp_err_t send_packet(const uint8_t *pkt, size_t len) {
+  void *lock = s_tx.tx_lock ? g_wifi_global_lock : NULL;
+  if (lock == NULL) {
+    return esp_now_send(BROADCAST, pkt, len);
+  }
+  int64_t t0 = esp_timer_get_time();
+  xSemaphoreTakeRecursive((SemaphoreHandle_t)lock, portMAX_DELAY);
+  int64_t t1 = esp_timer_get_time();
+  esp_err_t err = esp_now_send(BROADCAST, pkt, len);
+  uint32_t held = (uint32_t)(esp_timer_get_time() - t1);
+  xSemaphoreGiveRecursive((SemaphoreHandle_t)lock);
+  uint32_t waited = (uint32_t)(t1 - t0);
+  if (held > s_tx.n.lock_max_us) {
+    s_tx.n.lock_max_us = held;
+  }
+  if (waited > s_tx.n.lock_wait_max_us) {
+    s_tx.n.lock_wait_max_us = waited;
+  }
+  return err;
+}
+
 // Lock held. Send the fragments of the record's next copy. False if the
 // radio has no buffer free: the rest of the copy waits for the next tick.
 static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
@@ -299,7 +332,7 @@ static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
     h.tx_us = (uint32_t)esp_timer_get_time();
     lt_header_pack(&h, pkt);
     memcpy(pkt + LT_HEADER_SIZE, rec->data + off, n);
-    esp_err_t err = esp_now_send(BROADCAST, pkt, LT_HEADER_SIZE + n);
+    esp_err_t err = send_packet(pkt, LT_HEADER_SIZE + n);
     if (err == ESP_OK) {
       s_tx.n.packets_sent++;
     } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
@@ -756,6 +789,8 @@ esp_err_t linktest_set(const char *key, int value) {
               : ESP_ERR_INVALID_ARG;
   } else if (strcmp(key, "standalone") == 0) {
     s_tx.standalone = value != 0;
+  } else if (strcmp(key, "tx_lock") == 0) {
+    s_tx.tx_lock = value != 0;
   } else if (strcmp(key, "diag_s") == 0) {
     if (value >= 0 && value <= 3600) {
       s_tx.diag_s = (uint16_t)value;
@@ -868,6 +903,9 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "overflow", n.overflow);
   cJSON_AddNumberToObject(o, "active_max", n.active_max);
   cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
+  cJSON_AddNumberToObject(o, "tx_lock", s_tx.tx_lock);
+  cJSON_AddNumberToObject(o, "lock_max_us", n.lock_max_us);
+  cJSON_AddNumberToObject(o, "lock_wait_max_us", n.lock_wait_max_us);
 }
 
 static void add_listener(cJSON *root) {
@@ -1088,6 +1126,7 @@ esp_err_t linktest_init(void) {
   s_tx.pcm_frame_ms = 2;
   s_tx.pat_period_ms = 32;
   s_tx.pcm_request = -1;
+  s_tx.tx_lock = true;
   s_tx.rate_err = apply_rate(s_tx.rate_mbps);
   new_run();
 
