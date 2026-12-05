@@ -44,6 +44,7 @@ char *linktest_status_json(void);
  *   pat_period_ms 2-100   and how often one is sent (2560 and 32: AC-3)
  *   standalone    0/1   leave the access point while a run lasts
  *   tx_lock       0/1   hold the Wi-Fi driver's lock across each send (on)
+ *   tx_raw        0/1   send through esp_wifi_80211_tx, not esp_now_send
  *   diag_s        0-3600  print the Wi-Fi driver's counts this often in a run
  *   pcm_seconds   start a PCM run of this length; 0 stops one
  *   reset         1     zero this board's listener counts

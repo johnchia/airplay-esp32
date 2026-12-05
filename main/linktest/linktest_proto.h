@@ -16,11 +16,13 @@
 #define LT_MAGIC       0x544C /* "LT" on the wire */
 #define LT_VERSION     1
 #define LT_HEADER_SIZE 28
-#define LT_MAX_PACKET  1470 /* ESP_NOW_MAX_DATA_LEN_V2 */
-#define LT_MAX_FRAG    (LT_MAX_PACKET - LT_HEADER_SIZE)
-#define LT_MAX_FRAME   3840
-#define LT_MAX_FRAGS   3
-#define LT_MAX_COPIES  4
+/* 44 bytes under ESP-NOW's 1470, so that the frame around a packet stays
+ * within the 1500 bytes esp_wifi_80211_tx() takes (the `tx_raw` path). */
+#define LT_MAX_PACKET 1426
+#define LT_MAX_FRAG   (LT_MAX_PACKET - LT_HEADER_SIZE)
+#define LT_MAX_FRAME  3840
+#define LT_MAX_FRAGS  3
+#define LT_MAX_COPIES 4
 
 #define LT_FORMAT_AC3     1 /* one AC-3 frame, as the host sent it */
 #define LT_FORMAT_PATTERN 2 /* lt_pattern_fill(), standing in for PCM */

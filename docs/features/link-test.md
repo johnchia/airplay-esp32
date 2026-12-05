@@ -31,7 +31,7 @@ idf.py -B build-lt-uac -DSDKCONFIG=build-lt-uac/sdkconfig \
 
 Every board built this way listens. A board becomes the sender when its USB host sends
 AC-3, or when it is told to start a pattern run. It needs ESP-IDF 5.4 or later for
-ESP-NOW v2.0 and its 1,470-byte packets.
+ESP-NOW v2.0, whose packets hold more than a kilobyte.
 
 ESP-NOW rides on the Wi-Fi driver, so a board running on Ethernet has no test.
 
@@ -84,6 +84,7 @@ the sender picks a new stream id and every listener starts its counts again.
 | `pat_period_ms` | 2–100 | How often such a frame is sent. 2,560 bytes every 32 ms puts the same packets on air as AC-3 at 640 kbps |
 | `standalone` | 0/1 | Leave the access point while a pattern run lasts, staying on its channel, and join again afterwards. The sender cannot be reached until the run ends |
 | `tx_lock` | 0/1 | Hold the Wi-Fi driver's own lock across each send, on unless turned off. It closes a race in the driver that leaves its transmit queue broken (ESP-IDF issues 18682 and 19269). `lock_max_us` and `lock_wait_max_us` in the status are the longest a send held the lock and waited for it |
+| `tx_raw` | 0/1 | Build the same frame by hand and send it with `esp_wifi_80211_tx()` instead of `esp_now_send()`. That call takes the driver's lock itself, so `tx_lock` does nothing while this is on. Listeners see no difference. |
 | `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
 | `reset` | 1 | Zero this board's listener counts |

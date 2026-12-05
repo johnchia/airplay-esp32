@@ -130,6 +130,7 @@ static struct {
   bool standalone;       // leave the access point for the length of a run
   uint16_t diag_s;       // print the driver's counts this often in a run
   bool tx_lock;          // hold the driver's lock across esp_now_send
+  bool tx_raw;           // send through esp_wifi_80211_tx instead
 
   // The run.
   uint16_t stream_id;
@@ -223,6 +224,11 @@ static esp_err_t apply_rate(uint8_t mbps) {
   default:
     return ESP_ERR_INVALID_ARG;
   }
+  // The raw path has its own rate setting, kept the same.
+  esp_err_t raw = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, cfg.rate);
+  if (raw != ESP_OK) {
+    ESP_LOGW(TAG, "Raw send rate not set: %s", esp_err_to_name(raw));
+  }
   return esp_now_set_peer_rate_config(BROADCAST, &cfg);
 }
 
@@ -278,8 +284,66 @@ static tx_rec_t *rec_alloc(void) {
 // An internal symbol, so one to check again on every ESP-IDF update.
 extern void *g_wifi_global_lock;
 
+// The other way to send (`tx_raw`): the same frame ESP-NOW would put on air,
+// built here and handed to esp_wifi_80211_tx(), which takes the driver's lock
+// itself. A listener cannot tell the two apart. One frame holds 1500 bytes.
+#define RAW_MAX_FRAME 1500
+#define RAW_HEAD      32 // MAC header, category, identifier, random value
+#define RAW_ELEM_HEAD 7
+#define RAW_ELEM_BODY 250
+#define RAW_MAX_DATA  (RAW_MAX_FRAME - RAW_HEAD - 6 * RAW_ELEM_HEAD)
+_Static_assert(LT_MAX_PACKET <= RAW_MAX_DATA, "a packet must fit a raw frame");
+
+static const uint8_t ESPRESSIF_OUI[3] = {0x18, 0xFE, 0x34};
+
+// Lock held (ours): one frame buffer, used by the sender task only.
+static esp_err_t send_raw(const uint8_t *pkt, size_t len) {
+  static uint8_t *frame;
+  if (len == 0 || len > RAW_MAX_DATA) {
+    return ESP_ERR_INVALID_SIZE;
+  }
+  if (frame == NULL) {
+    frame = malloc(RAW_MAX_FRAME);
+    if (frame == NULL) {
+      return ESP_ERR_NO_MEM;
+    }
+    // An action frame from us to everyone, vendor-specific, Espressif's.
+    memset(frame, 0, RAW_HEAD);
+    frame[0] = 0xD0;
+    memcpy(frame + 4, BROADCAST, 6);
+    esp_wifi_get_mac(WIFI_IF_STA, frame + 10);
+    memcpy(frame + 16, BROADCAST, 6);
+    frame[24] = 127;
+    memcpy(frame + 25, ESPRESSIF_OUI, 3);
+  }
+  uint32_t random = esp_random();
+  memcpy(frame + 28, &random, 4);
+  size_t at = RAW_HEAD;
+  while (len > 0) {
+    size_t n = len > RAW_ELEM_BODY ? RAW_ELEM_BODY : len;
+    len -= n;
+    frame[at] = 221;
+    frame[at + 1] = (uint8_t)(n + 5);
+    memcpy(frame + at + 2, ESPRESSIF_OUI, 3);
+    frame[at + 5] = 4;
+    // Version 2, and bit 4 says another element follows.
+    frame[at + 6] = (uint8_t)(2 | (len > 0 ? 0x10 : 0));
+    memcpy(frame + at + RAW_ELEM_HEAD, pkt, n);
+    pkt += n;
+    at += RAW_ELEM_HEAD + n;
+  }
+  esp_err_t err = esp_wifi_80211_tx(WIFI_IF_STA, frame, (int)at, true);
+  if (err == ESP_ERR_NO_MEM) {
+    err = ESP_ERR_ESPNOW_NO_MEM;
+  }
+  return err;
+}
+
 // Lock held (ours). esp_now_send(), under the driver's lock when asked for.
 static esp_err_t send_packet(const uint8_t *pkt, size_t len) {
+  if (s_tx.tx_raw) {
+    return send_raw(pkt, len);
+  }
   void *lock = s_tx.tx_lock ? g_wifi_global_lock : NULL;
   if (lock == NULL) {
     return esp_now_send(BROADCAST, pkt, len);
@@ -437,6 +501,16 @@ static void on_sent(const esp_now_send_info_t *info,
   if (info != NULL) {
     s_tx.n.send_cb_rate = (uint32_t)info->rate;
   }
+}
+
+// The raw path's confirmations: the driver reports those separately.
+static void on_raw_sent(const esp_80211_tx_info_t *info) {
+  if (info->tx_status == WIFI_SEND_SUCCESS) {
+    s_tx.n.send_cb_ok++;
+  } else {
+    s_tx.n.send_cb_fail++;
+  }
+  s_tx.n.send_cb_rate = (uint32_t)info->rate;
 }
 
 // Once a second on the sender task, lock not held. With `standalone` set the
@@ -791,6 +865,8 @@ esp_err_t linktest_set(const char *key, int value) {
     s_tx.standalone = value != 0;
   } else if (strcmp(key, "tx_lock") == 0) {
     s_tx.tx_lock = value != 0;
+  } else if (strcmp(key, "tx_raw") == 0) {
+    s_tx.tx_raw = value != 0;
   } else if (strcmp(key, "diag_s") == 0) {
     if (value >= 0 && value <= 3600) {
       s_tx.diag_s = (uint16_t)value;
@@ -904,6 +980,7 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "active_max", n.active_max);
   cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
   cJSON_AddNumberToObject(o, "tx_lock", s_tx.tx_lock);
+  cJSON_AddNumberToObject(o, "tx_raw", s_tx.tx_raw);
   cJSON_AddNumberToObject(o, "lock_max_us", n.lock_max_us);
   cJSON_AddNumberToObject(o, "lock_wait_max_us", n.lock_wait_max_us);
 }
@@ -1115,6 +1192,9 @@ esp_err_t linktest_init(void) {
   }
   if (err == ESP_OK) {
     err = esp_now_register_send_cb(on_sent);
+  }
+  if (err == ESP_OK) {
+    err = esp_wifi_register_80211_tx_cb(on_raw_sent);
   }
   if (err != ESP_OK) {
     ESP_LOGE(TAG, "ESP-NOW setup failed: %s", esp_err_to_name(err));
