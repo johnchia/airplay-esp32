@@ -39,10 +39,21 @@ static void burst_close(lt_rx_t *rx) {
   if (n > rx->stats.burst_max) {
     rx->stats.burst_max = n;
   }
+  lt_burst_t burst = {
+      .first_frame = rx->cur_first, .frames = n, .end_us = rx->now_us};
+  rx->stats.burst_log[rx->stats.bursts % LT_BURST_LOG] = burst;
+  rx->stats.bursts++;
+  if (n > rx->stats.burst_longest.frames) {
+    rx->stats.burst_longest = burst;
+  }
   rx->cur_burst = 0;
 }
 
+// Before the window moves: the frames lost start at its base.
 static void count_lost(lt_rx_t *rx, uint32_t n) {
+  if (rx->cur_burst == 0) {
+    rx->cur_first = rx->base;
+  }
   rx->stats.frames_lost += n;
   rx->cur_burst += n;
   // Kept current, so a burst still running shows in the maximum.
@@ -88,6 +99,7 @@ void lt_rx_packet(lt_rx_t *rx, const uint8_t *pkt, size_t len, uint32_t mac_us,
     return;
   }
   lt_rx_stats_t *st = &rx->stats;
+  rx->now_us = cb_us;
 
   if (!rx->started || h.stream_id != st->stream_id) {
     uint32_t bad = st->bad_packets;

@@ -80,6 +80,10 @@ the sender picks a new stream id and every listener starts its counts again.
 | `channel` | 1–13 | Radio channel, only while the board is not joined to an access point |
 | `pcm_slots` | 1–6 | Mono 48 kHz 16-bit channels in a pattern run's frames |
 | `pcm_frame_ms` | 2–5 | Length of those frames |
+| `pat_bytes` | 0–3840 | Frame size for a pattern run in place of the PCM size; 0 goes back to it |
+| `pat_period_ms` | 2–100 | How often such a frame is sent. 2,560 bytes every 32 ms puts the same packets on air as AC-3 at 640 kbps |
+| `standalone` | 0/1 | Leave the access point while a pattern run lasts, staying on its channel, and join again afterwards. The sender cannot be reached until the run ends |
+| `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
 | `reset` | 1 | Zero this board's listener counts |
 
@@ -116,6 +120,7 @@ it can no longer keep up.
 | `frames_partial` | Of the lost, those of which some fragment did arrive |
 | `done_by_copy` | Complete frames by the latest copy they needed: first, second, third, fourth |
 | `burst_hist`, `burst_max` | Runs of 1, 2, 3, 4, 5–8 and 9 or more lost frames in a row, and the longest |
+| `bursts`, `burst_longest` | The last eight loss bursts, newest first, and the longest: first frame lost, frames in a row, and seconds since it ended. The frame number places it on the sender's clock |
 | `jitter_radio` | Change in spacing between packets against the sender's own send times, by the radio's receive timestamp. Bins: under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest |
 | `jitter_callback` | The same by the clock read in the receive callback |
 | `callback_lag_min_us`, `callback_lag_max_us` | The callback's clock less the radio's timestamp |

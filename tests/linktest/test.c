@@ -366,6 +366,16 @@ static void test_rx(void) {
         (unsigned)st->burst_hist[1], (unsigned)st->burst_hist[5],
         (unsigned)st->burst_max);
   CHECK(st->first_frame_no == 0 && st->last_frame_no == 99, "frame range");
+  CHECK(st->bursts == 4 && st->burst_longest.first_frame == 40 &&
+            st->burst_longest.frames == 10,
+        "%u bursts, longest %u from %u", (unsigned)st->bursts,
+        (unsigned)st->burst_longest.frames,
+        (unsigned)st->burst_longest.first_frame);
+  CHECK(st->burst_log[0].first_frame == 20 && st->burst_log[0].frames == 1 &&
+            st->burst_log[1].first_frame == 30 &&
+            st->burst_log[1].frames == 2 &&
+            st->burst_log[3].first_frame == 60 && st->burst_log[3].frames == 1,
+        "burst log");
 
   printf("A long outage\n");
   begin();

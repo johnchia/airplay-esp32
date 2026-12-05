@@ -121,8 +121,12 @@ static struct {
   uint8_t rate_mbps;
   uint8_t pcm_slots;
   uint8_t pcm_frame_ms;
-  int32_t pcm_request; // seconds asked for since the last apply, -1 for none
-  esp_err_t rate_err;  // what esp_now_set_peer_rate_config answered
+  uint16_t pat_bytes;    // frame size for a pattern run, 0 for the PCM size
+  uint8_t pat_period_ms; // and how often one is made
+  int32_t pcm_request;   // seconds asked for since the last apply, -1 for none
+  esp_err_t rate_err;    // what esp_now_set_peer_rate_config answered
+  bool standalone;       // leave the access point for the length of a run
+  uint16_t diag_s;       // print the driver's counts this often in a run
 
   // The run.
   uint16_t stream_id;
@@ -331,6 +335,12 @@ static void pcm_generate(int64_t now) {
     return;
   }
   size_t len = (size_t)s_tx.pcm_slots * s_tx.pcm_frame_ms * PCM_BYTES_PER_MS;
+  int64_t period_us = (int64_t)s_tx.pcm_frame_ms * 1000;
+  if (s_tx.pat_bytes != 0) {
+    // Any frame at any pace: 2560 bytes every 32 ms is AC-3 at 640 kbps.
+    len = s_tx.pat_bytes;
+    period_us = (int64_t)s_tx.pat_period_ms * 1000;
+  }
   // Bounded, so a long stall is not answered with a flood.
   for (int i = 0; i < 4 && now >= s_tx.pcm_next_us; i++) {
     tx_rec_t *rec = rec_alloc();
@@ -341,7 +351,7 @@ static void pcm_generate(int64_t now) {
       rec->due_us = s_tx.pcm_next_us;
       lt_pattern_fill(rec->data, len, rec->frame_no);
     }
-    s_tx.pcm_next_us += (int64_t)s_tx.pcm_frame_ms * 1000;
+    s_tx.pcm_next_us += period_us;
   }
 }
 
@@ -396,6 +406,54 @@ static void on_sent(const esp_now_send_info_t *info,
   }
 }
 
+// Once a second on the sender task, lock not held. With `standalone` set the
+// board leaves its access point while a run lasts, staying on the channel it
+// was on, and joins again afterwards: nothing then makes the radio serve the
+// access point during the run.
+static void go_standalone(bool running) {
+  static bool away;
+  static uint8_t home_channel;
+  bool want = running && s_tx.standalone;
+  if (want && !away) {
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&home_channel, &second);
+    wifi_hold_offline(true);
+    ESP_LOGI(TAG, "Left the access point for the run, staying on channel %u",
+             home_channel);
+  } else if (!want && away) {
+    wifi_hold_offline(false);
+    ESP_LOGI(TAG, "Run over: joining the access point again");
+  } else if (away && !wifi_is_connected()) {
+    uint8_t channel = 0;
+    wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&channel, &second);
+    if (channel != home_channel) {
+      ESP_LOGW(TAG, "Channel moved to %u, back to %u (%s)", channel,
+               home_channel,
+               esp_err_to_name(
+                   esp_wifi_set_channel(home_channel, WIFI_SECOND_CHAN_NONE)));
+    }
+  }
+  away = want;
+}
+
+// The driver's own counts, printed from a task that may be kept waiting by
+// the console without holding the sender up.
+static void diag_task(void *arg) {
+  (void)arg;
+  int waited = 0;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    uint16_t every = s_tx.diag_s;
+    if (every == 0 || !s_tx.pcm_running) {
+      waited = 0;
+    } else if (++waited >= every) {
+      waited = 0;
+      esp_wifi_statis_dump(WIFI_STATIS_ALL);
+    }
+  }
+}
+
 // Once a second on the sender task, lock not held. The radio has been seen
 // to stop sending and receiving while everything else carries on; this
 // catches the moment and prints what the driver knows.
@@ -404,6 +462,7 @@ static void watch_radio(int64_t now) {
   static uint32_t last_handed;
   static uint32_t last_confirmed;
   static bool stalled;
+  static int stalled_s;
   static int quiet_s;
   if (now < next_us) {
     return;
@@ -422,25 +481,46 @@ static void watch_radio(int64_t now) {
   last_handed = handed;
   last_confirmed = confirmed;
 
+  go_standalone(running);
   if (running && ++quiet_s >= 5) {
     quiet_s = 0;
+    uint8_t ch = 0;
+    wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+    esp_wifi_get_channel(&ch, &sec);
     ESP_LOGI(TAG,
              "sent %" PRIu32 " confirmed %" PRIu32 " failed %" PRIu32
-             " no_mem %" PRIu32 " gave_up %" PRIu32 " rate %" PRIu32,
+             " no_mem %" PRIu32 " gave_up %" PRIu32 " rate %" PRIu32
+             " frame %" PRIu32 " ch %u %s",
              n.packets_sent, n.send_cb_ok, n.send_cb_fail, n.send_no_mem,
-             n.send_gave_up, n.send_cb_rate);
+             n.send_gave_up, n.send_cb_rate, s_tx.next_frame_no, ch,
+             wifi_is_connected() ? "joined" : "alone");
   }
   if (!trying || moving) {
     if (stalled && moving) {
-      ESP_LOGW(TAG, "Radio is confirming packets again");
+      ESP_LOGW(TAG, "Radio is confirming packets again after %d s", stalled_s);
     }
     stalled = false;
     return;
   }
   if (stalled) {
+    // Try to free it, gentlest first, to learn what does. wifi.c reconnects
+    // by itself after a disconnect and after a restart.
+    stalled_s++;
+    if (stalled_s == 2) {
+      ESP_LOGW(TAG, "Still stalled: disconnecting from the access point (%s)",
+               esp_err_to_name(esp_wifi_disconnect()));
+    } else if (stalled_s == 10) {
+      esp_err_t stop = esp_wifi_stop();
+      esp_err_t start = esp_wifi_start();
+      ESP_LOGW(TAG, "Still stalled: restarted Wi-Fi (stop %s, start %s)",
+               esp_err_to_name(stop), esp_err_to_name(start));
+    } else if (stalled_s == 30) {
+      ESP_LOGE(TAG, "Radio did not recover");
+    }
     return;
   }
   stalled = true;
+  stalled_s = 0;
   s_tx.n.stalls++;
   uint8_t channel = 0;
   wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
@@ -652,6 +732,18 @@ esp_err_t linktest_set(const char *key, int value) {
     } else {
       err = ESP_ERR_INVALID_ARG;
     }
+  } else if (strcmp(key, "pat_bytes") == 0) {
+    if (value >= 0 && value <= LT_MAX_FRAME) {
+      s_tx.pat_bytes = (uint16_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "pat_period_ms") == 0) {
+    if (value >= 2 && value <= 100) {
+      s_tx.pat_period_ms = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
   } else if (strcmp(key, "pcm_seconds") == 0) {
     if (value >= 0 && value <= 86400) {
       s_tx.pcm_request = value;
@@ -662,6 +754,14 @@ esp_err_t linktest_set(const char *key, int value) {
     err = value >= 1 && value <= 13
               ? esp_wifi_set_channel((uint8_t)value, WIFI_SECOND_CHAN_NONE)
               : ESP_ERR_INVALID_ARG;
+  } else if (strcmp(key, "standalone") == 0) {
+    s_tx.standalone = value != 0;
+  } else if (strcmp(key, "diag_s") == 0) {
+    if (value >= 0 && value <= 3600) {
+      s_tx.diag_s = (uint16_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
   } else if (strcmp(key, "decode") == 0) {
     s_rx.decode = value != 0;
   } else if (strcmp(key, "reset") == 0) {
@@ -686,8 +786,13 @@ void linktest_apply(void) {
     s_tx.pcm_running = true;
     s_tx.pcm_next_us = s_tx.run_start_us;
     s_tx.pcm_end_us = s_tx.run_start_us + (int64_t)s_tx.pcm_request * 1000000;
-    ESP_LOGI(TAG, "PCM run: %u slots, %u ms frames, %" PRId32 " s",
-             s_tx.pcm_slots, s_tx.pcm_frame_ms, s_tx.pcm_request);
+    if (s_tx.pat_bytes != 0) {
+      ESP_LOGI(TAG, "Pattern run: %u bytes every %u ms, %" PRId32 " s",
+               s_tx.pat_bytes, s_tx.pat_period_ms, s_tx.pcm_request);
+    } else {
+      ESP_LOGI(TAG, "PCM run: %u slots, %u ms frames, %" PRId32 " s",
+               s_tx.pcm_slots, s_tx.pcm_frame_ms, s_tx.pcm_request);
+    }
   }
   s_tx.pcm_request = -1;
   ESP_LOGI(TAG, "Run %04x: %u copies %u ms apart at %u Mbps (%s)",
@@ -706,6 +811,15 @@ static void add_hist(cJSON *obj, const char *name, const uint32_t *hist,
   for (int i = 0; i < bins; i++) {
     cJSON_AddItemToArray(arr, cJSON_CreateNumber(hist[i]));
   }
+}
+
+static void add_burst(cJSON *arr, const lt_burst_t *b, uint32_t now_us) {
+  cJSON *o = cJSON_CreateObject();
+  cJSON_AddNumberToObject(o, "first_frame", b->first_frame);
+  cJSON_AddNumberToObject(o, "frames", b->frames);
+  // Wraps after 71 minutes.
+  cJSON_AddNumberToObject(o, "ago_s", (double)(now_us - b->end_us) / 1e6);
+  cJSON_AddItemToArray(arr, o);
 }
 
 static void add_jitter(cJSON *obj, const char *name, const lt_jitter_t *j) {
@@ -727,6 +841,8 @@ static void add_sender(cJSON *root) {
   cJSON_AddStringToObject(o, "rate_result", esp_err_to_name(s_tx.rate_err));
   cJSON_AddNumberToObject(o, "pcm_slots", s_tx.pcm_slots);
   cJSON_AddNumberToObject(o, "pcm_frame_ms", s_tx.pcm_frame_ms);
+  cJSON_AddNumberToObject(o, "pat_bytes", s_tx.pat_bytes);
+  cJSON_AddNumberToObject(o, "pat_period_ms", s_tx.pat_period_ms);
   cJSON_AddBoolToObject(o, "pcm_running", s_tx.pcm_running);
   cJSON_AddNumberToObject(o, "run_s",
                           (double)(esp_timer_get_time() - s_tx.run_start_us) /
@@ -796,6 +912,17 @@ static void add_listener(cJSON *root) {
   add_hist(o, "done_by_copy", st.done_by_copy, LT_MAX_COPIES);
   add_hist(o, "burst_hist", st.burst_hist, LT_BURST_BINS);
   cJSON_AddNumberToObject(o, "burst_max", st.burst_max);
+  // Newest first. A frame number places a burst on the sender's clock; the
+  // age places it on this board's.
+  uint32_t now_us = (uint32_t)esp_timer_get_time();
+  cJSON *log = cJSON_AddArrayToObject(o, "bursts");
+  for (uint32_t i = 0; i < LT_BURST_LOG && i < st.bursts; i++) {
+    add_burst(log, &st.burst_log[(st.bursts - 1 - i) % LT_BURST_LOG], now_us);
+  }
+  if (st.burst_longest.frames != 0) {
+    add_burst(cJSON_AddArrayToObject(o, "burst_longest"), &st.burst_longest,
+              now_us);
+  }
   add_jitter(o, "jitter_radio", &st.jitter_mac);
   add_jitter(o, "jitter_callback", &st.jitter_cb);
   cJSON_AddNumberToObject(o, "callback_lag_min_us", x.cb_lag_min_us);
@@ -959,6 +1086,7 @@ esp_err_t linktest_init(void) {
   s_tx.rate_mbps = 24;
   s_tx.pcm_slots = 2;
   s_tx.pcm_frame_ms = 2;
+  s_tx.pat_period_ms = 32;
   s_tx.pcm_request = -1;
   s_tx.rate_err = apply_rate(s_tx.rate_mbps);
   new_run();
@@ -967,7 +1095,9 @@ esp_err_t linktest_init(void) {
                               SENDER_TASK_PRIO, &s_tx.task,
                               TASK_CORE) != pdPASS ||
       xTaskCreatePinnedToCore(decode_task, "lt_decode", DECODE_TASK_STACK, NULL,
-                              DECODE_TASK_PRIO, NULL, TASK_CORE) != pdPASS) {
+                              DECODE_TASK_PRIO, NULL, TASK_CORE) != pdPASS ||
+      xTaskCreatePinnedToCore(diag_task, "lt_diag", 4096, NULL, 1, NULL,
+                              TASK_CORE) != pdPASS) {
     ESP_LOGE(TAG, "Failed to create the link test's tasks");
     return ESP_ERR_NO_MEM;
   }

@@ -35,6 +35,7 @@ static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
 static bool s_wifi_initialized = false;
 static bool s_sta_connected = false;
+static bool s_hold_offline = false;
 static bool s_bssid_set = false;
 static esp_timer_handle_t s_retry_timer = NULL;
 
@@ -60,7 +61,7 @@ void wifi_set_hostname(const char *device_name) {
 }
 
 static void retry_timer_callback(void *arg) {
-  if (!s_sta_connected) {
+  if (!s_sta_connected && !s_hold_offline) {
     ESP_LOGI(TAG, "Retry timer fired, reconnecting (attempt %d)...",
              s_retry_num + 1);
     esp_wifi_connect();
@@ -105,6 +106,9 @@ static void event_handler(void *arg, esp_event_base_t event_base,
     wifi_event_sta_disconnected_t *disconnected =
         (wifi_event_sta_disconnected_t *)event_data;
     ESP_LOGI(TAG, "Disconnected from AP, reason: %d", disconnected->reason);
+    if (s_hold_offline) {
+      return;
+    }
 
     s_retry_num++;
 
@@ -486,6 +490,16 @@ esp_err_t wifi_scan(wifi_ap_record_t **ap_list, uint16_t *ap_count) {
   *ap_list = aps;
   *ap_count = number;
   return ESP_OK;
+}
+
+void wifi_hold_offline(bool hold) {
+  s_hold_offline = hold;
+  if (hold) {
+    esp_wifi_disconnect();
+  } else if (!s_sta_connected) {
+    s_retry_num = 0;
+    esp_wifi_connect();
+  }
 }
 
 void wifi_stop(void) {

@@ -20,6 +20,15 @@
 /** |jitter| under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest. */
 #define LT_JITTER_BINS 9
 
+/** Loss bursts kept with their place and time, newest overwriting oldest. */
+#define LT_BURST_LOG 8
+
+typedef struct {
+  uint32_t first_frame; /**< first frame number lost */
+  uint32_t frames;      /**< how many in a row */
+  uint32_t end_us;      /**< callback clock at the packet that ended it */
+} lt_burst_t;
+
 typedef struct {
   uint32_t hist[LT_JITTER_BINS];
   uint32_t max_us;
@@ -50,6 +59,9 @@ typedef struct {
 
   uint32_t burst_hist[LT_BURST_BINS];
   uint32_t burst_max;
+  uint32_t bursts;                    /**< finished bursts of any length */
+  lt_burst_t burst_log[LT_BURST_LOG]; /**< burst n is at n % LT_BURST_LOG */
+  lt_burst_t burst_longest;
 
   /** Interarrival jitter against the sender's own send times. */
   lt_jitter_t jitter_mac; /**< by the radio's receive timestamp */
@@ -80,6 +92,8 @@ typedef struct {
   bool started;
   uint32_t base; /**< oldest frame number still open */
   uint32_t cur_burst;
+  uint32_t cur_first; /**< first frame of the burst now running */
+  uint32_t now_us;    /**< callback clock of the packet in hand */
   bool have_prev;
   uint32_t prev_tx_us;
   uint32_t prev_mac_us;

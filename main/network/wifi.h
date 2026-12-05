@@ -53,6 +53,12 @@ esp_err_t wifi_scan(wifi_ap_record_t **ap_list, uint16_t *ap_count);
 void wifi_stop(void);
 
 /**
+ * Leave the access point and stay away (true), or join it again (false).
+ * The radio stays up on its channel meanwhile.
+ */
+void wifi_hold_offline(bool hold);
+
+/**
  * Set the DHCP hostname from the given device name.
  * Sanitizes to a valid DNS label (lowercase, hyphens for spaces/symbols).
  * Takes effect on the next DHCP transaction.
