@@ -110,7 +110,10 @@ scripts/linktest_poll.py --sender 192.168.1.50 \
 Two slots stand for stereo PCM (1.54 Mbps), four for 3.1 and six for 5.1 (4.61 Mbps).
 On the sender, `send_no_mem` counts packets the radio had no buffer for and that were
 tried again a millisecond later. `send_gave_up`, `overflow` and `late_max_us` show when
-it can no longer keep up.
+it can no longer keep up. `confirm` times each packet inside the driver, from being
+accepted to being confirmed sent: a histogram with bins under 1, 2, 5, 10, 15, 20, 30,
+40, 50, 60, 80, 100 and 150 ms, then the rest, and the longest in `max_us`. It means
+nothing after a radio stall.
 
 ## What a listener reports
 
@@ -126,6 +129,7 @@ it can no longer keep up.
 | `jitter_radio` | Change in spacing between packets against the sender's own send times, by the radio's receive timestamp. Bins: under 0.25, 0.5, 1, 2, 5, 10, 20 and 50 ms, then the rest |
 | `lateness` | How long after its own time each complete frame became whole, measured against the quickest frame of the last half minute to a minute: the delay a playout buffer has to cover. It includes the sender running late and the wait for a repeat; lost frames are not in it. Bins: under 2, 5, 10, 15, 20, 25, 30, 40, 50, 60, 80, 100 and 150 ms, then the rest |
 | `jitter_callback` | The same by the clock read in the receive callback |
+| `holds` | Hold-ups: a packet that arrived 20 ms or more later than the sender's own stamps put it after the one before. `phase_hist` counts them by where in the access point's beacon interval the hold-up began, in 16 bins of 6.4 ms with a beacon at the start of the first; `phase_hist_long` counts those of 40 ms or more. Hold-ups caused by what follows a beacon pile up in the first bins. It assumes a beacon every 102.4 ms and needs this board joined to the access point |
 | `callback_lag_min_us`, `callback_lag_max_us` | The callback's clock less the radio's timestamp |
 | `rssi_min`, `rssi_avg`, `rssi_max` | Signal strength in dBm |
 | `ac3_crc_fail`, `pattern_fail` | Complete frames whose contents were wrong |

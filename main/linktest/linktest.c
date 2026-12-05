@@ -90,6 +90,11 @@ typedef struct {
   uint8_t *data; // LT_MAX_FRAME bytes
 } tx_rec_t;
 
+// Upper edges, in ms, of the bins that time a packet inside the driver.
+#define CONFIRM_BINS 14
+static const uint16_t CONFIRM_EDGES_MS[CONFIRM_BINS - 1] = {
+    1, 2, 5, 10, 15, 20, 30, 40, 50, 60, 80, 100, 150};
+
 typedef struct {
   uint32_t bursts_other; // IEC 61937 bursts that were not AC-3
   uint32_t ac3_ok;
@@ -110,6 +115,9 @@ typedef struct {
   uint32_t late_max_us;      // longest a copy went out after it fell due
   uint32_t lock_max_us;      // longest esp_now_send held the driver's lock
   uint32_t lock_wait_max_us; // and longest it waited to get it
+  // From a packet being accepted to the radio confirming it.
+  uint32_t confirm_hist[CONFIRM_BINS];
+  uint32_t confirm_max_us;
 } tx_counts_t;
 
 static struct {
@@ -147,6 +155,12 @@ static struct {
 // Listener state
 // ============================================================================
 
+#define HOLD_US         20000
+#define HOLD_LONG_US    40000
+#define HOLD_PHASE_BINS 16
+// 100 time units of 1024 us: what nearly every access point uses.
+#define BEACON_US 102400
+
 typedef struct {
   uint8_t sender[ESP_NOW_ETH_ALEN];
   int64_t first_us;
@@ -162,6 +176,14 @@ typedef struct {
   uint32_t decode_dropped; // frames that found the decoder's queue full
   uint64_t decode_sum_us;
   uint32_t decode_max_us;
+  // Hold-ups: a packet arriving HOLD_US or more later than the sender's own
+  // stamps say it should follow the one before. Counted by where in the
+  // access point's beacon interval the hold-up began, beacons being at 0.
+  bool have_prev;
+  int64_t prev_us;
+  uint32_t prev_tx_us;
+  uint32_t hold_phase[HOLD_PHASE_BINS];
+  uint32_t hold_phase_long[HOLD_PHASE_BINS]; // those of HOLD_LONG_US or more
 } rx_extra_t;
 
 typedef struct {
@@ -339,8 +361,49 @@ static esp_err_t send_raw(const uint8_t *pkt, size_t len) {
   return err;
 }
 
-// Lock held (ours). esp_now_send(), under the driver's lock when asked for.
+// When each packet in the driver was handed over. The driver confirms them
+// in the order it took them, so the oldest entry is the one being confirmed.
+// The sender task writes the head, the confirmation callback the tail.
+#define SENT_RING 64
+static uint32_t s_sent_at[SENT_RING];
+static volatile uint32_t s_sent_head;
+static volatile uint32_t s_sent_tail;
+
+static esp_err_t send_packet_now(const uint8_t *pkt, size_t len);
+
+// Lock held (ours). Send one packet either way, noting when.
 static esp_err_t send_packet(const uint8_t *pkt, size_t len) {
+  // Noted first: the confirmation can come before the send call returns.
+  uint32_t head = s_sent_head;
+  s_sent_at[head % SENT_RING] = (uint32_t)esp_timer_get_time();
+  s_sent_head = head + 1;
+  esp_err_t err = send_packet_now(pkt, len);
+  if (err != ESP_OK) {
+    s_sent_head = head;
+  }
+  return err;
+}
+
+// On the Wi-Fi task, for every confirmation.
+static void confirm_timed(void) {
+  uint32_t tail = s_sent_tail;
+  if (tail == s_sent_head) {
+    return;
+  }
+  uint32_t took = (uint32_t)esp_timer_get_time() - s_sent_at[tail % SENT_RING];
+  s_sent_tail = tail + 1;
+  unsigned bin = 0;
+  while (bin < CONFIRM_BINS - 1 && took >= CONFIRM_EDGES_MS[bin] * 1000U) {
+    bin++;
+  }
+  s_tx.n.confirm_hist[bin]++;
+  if (took > s_tx.n.confirm_max_us) {
+    s_tx.n.confirm_max_us = took;
+  }
+}
+
+// Lock held (ours). esp_now_send(), under the driver's lock when asked for.
+static esp_err_t send_packet_now(const uint8_t *pkt, size_t len) {
   if (s_tx.tx_raw) {
     return send_raw(pkt, len);
   }
@@ -501,6 +564,7 @@ static void on_sent(const esp_now_send_info_t *info,
   if (info != NULL) {
     s_tx.n.send_cb_rate = (uint32_t)info->rate;
   }
+  confirm_timed();
 }
 
 // The raw path's confirmations: the driver reports those separately.
@@ -511,6 +575,7 @@ static void on_raw_sent(const esp_80211_tx_info_t *info) {
     s_tx.n.send_cb_fail++;
   }
   s_tx.n.send_cb_rate = (uint32_t)info->rate;
+  confirm_timed();
 }
 
 // Once a second on the sender task, lock not held. With `standalone` set the
@@ -738,6 +803,22 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data,
       s_rx.x.cb_lag_max_us = lag;
     }
     s_rx.x.last_us = now;
+    int64_t gap = now - s_rx.x.prev_us;
+    int64_t excess = gap - (int32_t)(h.tx_us - s_rx.x.prev_tx_us);
+    if (s_rx.x.have_prev && excess >= HOLD_US) {
+      // This board's copy of the access point's clock, back at the packet
+      // before the gap: the last thing sent before the hold-up.
+      int64_t began = esp_wifi_get_tsf_time(WIFI_IF_STA) - gap;
+      unsigned bin = (unsigned)((began % BEACON_US + BEACON_US) % BEACON_US *
+                                HOLD_PHASE_BINS / BEACON_US);
+      s_rx.x.hold_phase[bin]++;
+      if (excess >= HOLD_LONG_US) {
+        s_rx.x.hold_phase_long[bin]++;
+      }
+    }
+    s_rx.x.have_prev = true;
+    s_rx.x.prev_us = now;
+    s_rx.x.prev_tx_us = h.tx_us;
   }
   lt_rx_packet(s_rx.rx, data, (size_t)len, mac_us, (uint32_t)now, rssi);
   xSemaphoreGive(s_rx.lock);
@@ -983,6 +1064,9 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "tx_raw", s_tx.tx_raw);
   cJSON_AddNumberToObject(o, "lock_max_us", n.lock_max_us);
   cJSON_AddNumberToObject(o, "lock_wait_max_us", n.lock_wait_max_us);
+  cJSON *confirm = cJSON_AddObjectToObject(o, "confirm");
+  add_hist(confirm, "hist", n.confirm_hist, CONFIRM_BINS);
+  cJSON_AddNumberToObject(confirm, "max_us", n.confirm_max_us);
 }
 
 static void add_listener(cJSON *root) {
@@ -1043,6 +1127,9 @@ static void add_listener(cJSON *root) {
   cJSON *late = cJSON_AddObjectToObject(o, "lateness");
   add_hist(late, "hist", st.lateness.hist, LT_LATE_BINS);
   cJSON_AddNumberToObject(late, "max_us", st.lateness.max_us);
+  cJSON *holds = cJSON_AddObjectToObject(o, "holds");
+  add_hist(holds, "phase_hist", x.hold_phase, HOLD_PHASE_BINS);
+  add_hist(holds, "phase_hist_long", x.hold_phase_long, HOLD_PHASE_BINS);
   cJSON_AddNumberToObject(o, "callback_lag_min_us", x.cb_lag_min_us);
   cJSON_AddNumberToObject(o, "callback_lag_max_us", x.cb_lag_max_us);
   cJSON_AddNumberToObject(o, "rssi_min", st.rssi_min);
