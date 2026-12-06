@@ -45,6 +45,8 @@ char *linktest_status_json(void);
  *   standalone    0/1   leave the access point while a run lasts
  *   tx_lock       0/1   hold the Wi-Fi driver's lock across each send (on)
  *   tx_raw        0/1   send through esp_wifi_80211_tx, not esp_now_send
+ *   tx_cap        0-32  most packets left in the driver at once; 0 no limit
+ *   give_up_ms    1-200 skip a copy or shard this late (20)
  *   fec_data      0-8   erasure code: cut each frame into this many shards
  *                       and send it once, spacing_ms between shards; 0 sends
  *                       copies as before

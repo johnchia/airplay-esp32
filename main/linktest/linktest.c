@@ -64,7 +64,11 @@ static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
 #define DECODE_POOL       4
 #define AC3_FRAME_US      32000
 // A copy the radio has refused for this long is dropped, not sent stale.
-#define SEND_GIVE_UP_US 20000
+// What send_packet() answers when the cap on packets in the driver is
+// reached: nothing was handed over, and the packet waits like a refused one.
+#define LT_ERR_HELD ESP_ERR_NOT_FINISHED
+// A packet unconfirmed for this long is taken to be lost to the count.
+#define CAP_STUCK_US    500000
 #define CHANNEL_MOVE_US 5000000
 
 #if CONFIG_FREERTOS_UNICORE
@@ -107,6 +111,9 @@ typedef struct {
   uint32_t frames_sent; // every copy handed over
   uint32_t packets_sent;
   uint32_t send_no_mem;  // esp_now_send had no buffer; tried again later
+  uint32_t send_held;    // waited instead, the driver holding tx_cap packets
+  uint32_t cap_resync;   // times the count of packets in the driver was reset
+  uint32_t inflight_max; // most packets in the driver at once
   uint32_t send_gave_up; // copies abandoned after waiting too long for one
   uint32_t send_err;     // esp_now_send failed some other way
   uint32_t send_cb_ok;
@@ -142,6 +149,9 @@ static struct {
   uint16_t diag_s;       // print the driver's counts this often in a run
   bool tx_lock;          // hold the driver's lock across esp_now_send
   bool tx_raw;           // send through esp_wifi_80211_tx instead
+  volatile bool waiting; // a packet waits for the driver to confirm one
+  uint8_t tx_cap;        // most packets left in the driver at once, 0: any
+  uint8_t give_up_ms;    // a copy or shard this late is skipped
   uint8_t fec_data;      // erasure code: data shards per frame, 0 for copies
   uint8_t fec_parity;    // and parity shards
   uint8_t run_channel;   // channel to use while off the access point, 0: its
@@ -382,15 +392,46 @@ static esp_err_t send_packet_now(const uint8_t *pkt, size_t len);
 
 // Lock held (ours). Send one packet either way, noting when.
 static esp_err_t send_packet(const uint8_t *pkt, size_t len) {
-  // Noted first: the confirmation can come before the send call returns.
   uint32_t head = s_sent_head;
-  s_sent_at[head % SENT_RING] = (uint32_t)esp_timer_get_time();
+  uint32_t now = (uint32_t)esp_timer_get_time();
+  uint32_t inflight = head - s_sent_tail;
+  if (s_tx.tx_cap != 0 && inflight >= s_tx.tx_cap) {
+    // The driver has enough. What it holds cannot be taken back, so the
+    // less it holds while the channel is busy, the less stale audio goes
+    // out ahead of fresh when the channel clears.
+    if (now - s_sent_at[s_sent_tail % SENT_RING] < CAP_STUCK_US) {
+      s_tx.waiting = true;
+      return LT_ERR_HELD;
+    }
+    // Confirmations went missing: start the count again.
+    s_sent_tail = head;
+    s_tx.n.cap_resync++;
+    inflight = 0;
+  }
+  if (inflight + 1 > s_tx.n.inflight_max) {
+    s_tx.n.inflight_max = inflight + 1;
+  }
+  // Noted first: the confirmation can come before the send call returns.
+  s_sent_at[head % SENT_RING] = now;
   s_sent_head = head + 1;
   esp_err_t err = send_packet_now(pkt, len);
   if (err != ESP_OK) {
     s_sent_head = head;
   }
   return err;
+}
+
+// Lock held. Whether a send was put off, counting which way.
+static bool put_off(esp_err_t err) {
+  if (err == ESP_ERR_ESPNOW_NO_MEM) {
+    s_tx.n.send_no_mem++;
+    return true;
+  }
+  if (err == LT_ERR_HELD) {
+    s_tx.n.send_held++;
+    return true;
+  }
+  return false;
 }
 
 // On the Wi-Fi task, for every confirmation.
@@ -408,6 +449,11 @@ static void confirm_timed(void) {
   s_tx.n.confirm_hist[bin]++;
   if (took > s_tx.n.confirm_max_us) {
     s_tx.n.confirm_max_us = took;
+  }
+  // A packet is waiting for this room: no need to wait for the next tick.
+  if (s_tx.waiting && s_tx.task != NULL) {
+    s_tx.waiting = false;
+    xTaskNotifyGive(s_tx.task);
   }
 }
 
@@ -453,7 +499,7 @@ static bool send_shard(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
     rec->active = false;
     return true;
   }
-  if (late > SEND_GIVE_UP_US) {
+  if (late > s_tx.give_up_ms * 1000U) {
     s_tx.n.send_gave_up++;
   } else {
     lt_header_t h = {
@@ -488,8 +534,7 @@ static bool send_shard(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
     esp_err_t err = send_packet(pkt, LT_HEADER_SIZE + shard);
     if (err == ESP_OK) {
       s_tx.n.packets_sent++;
-    } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
-      s_tx.n.send_no_mem++;
+    } else if (put_off(err)) {
       return false;
     } else {
       s_tx.n.send_err++;
@@ -527,7 +572,7 @@ static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
   if (late > s_tx.n.late_max_us) {
     s_tx.n.late_max_us = late;
   }
-  bool give_up = late > SEND_GIVE_UP_US;
+  bool give_up = late > s_tx.give_up_ms * 1000U;
   for (unsigned frag = rec->next_frag; frag < h.frag_count && !give_up;
        frag++) {
     size_t off = (size_t)frag * LT_MAX_FRAG;
@@ -543,8 +588,7 @@ static bool send_copy(tx_rec_t *rec, uint8_t *pkt, int64_t now) {
     esp_err_t err = send_packet(pkt, LT_HEADER_SIZE + n);
     if (err == ESP_OK) {
       s_tx.n.packets_sent++;
-    } else if (err == ESP_ERR_ESPNOW_NO_MEM) {
-      s_tx.n.send_no_mem++;
+    } else if (put_off(err)) {
       rec->next_frag = (uint8_t)frag;
       return false;
     } else {
@@ -730,7 +774,7 @@ static void watch_radio(int64_t now) {
   tx_counts_t n = s_tx.n;
   bool running = s_tx.pcm_running;
   xSemaphoreGive(s_tx.lock);
-  uint32_t handed = n.packets_sent + n.send_no_mem;
+  uint32_t handed = n.packets_sent + n.send_no_mem + n.send_held;
   uint32_t confirmed = n.send_cb_ok + n.send_cb_fail;
   bool trying = handed != last_handed;
   bool moving = confirmed != last_confirmed;
@@ -1033,6 +1077,18 @@ esp_err_t linktest_set(const char *key, int value) {
     s_tx.tx_lock = value != 0;
   } else if (strcmp(key, "tx_raw") == 0) {
     s_tx.tx_raw = value != 0;
+  } else if (strcmp(key, "tx_cap") == 0) {
+    if (value >= 0 && value <= 32) {
+      s_tx.tx_cap = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "give_up_ms") == 0) {
+    if (value >= 1 && value <= 200) {
+      s_tx.give_up_ms = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
   } else if (strcmp(key, "fec_data") == 0) {
     if (value >= 0 && value <= LT_FEC_MAX_DATA) {
       s_tx.fec_data = (uint8_t)value;
@@ -1165,6 +1221,11 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "frames_sent", n.frames_sent);
   cJSON_AddNumberToObject(o, "packets_sent", n.packets_sent);
   cJSON_AddNumberToObject(o, "send_no_mem", n.send_no_mem);
+  cJSON_AddNumberToObject(o, "send_held", n.send_held);
+  cJSON_AddNumberToObject(o, "cap_resync", n.cap_resync);
+  cJSON_AddNumberToObject(o, "inflight_max", n.inflight_max);
+  cJSON_AddNumberToObject(o, "tx_cap", s_tx.tx_cap);
+  cJSON_AddNumberToObject(o, "give_up_ms", s_tx.give_up_ms);
   cJSON_AddNumberToObject(o, "send_gave_up", n.send_gave_up);
   cJSON_AddNumberToObject(o, "send_err", n.send_err);
   cJSON_AddNumberToObject(o, "send_cb_ok", n.send_cb_ok);
@@ -1417,6 +1478,7 @@ esp_err_t linktest_init(void) {
   s_tx.pat_period_ms = 32;
   s_tx.pcm_request = -1;
   s_tx.tx_lock = true;
+  s_tx.give_up_ms = 20;
   s_tx.rate_err = apply_rate(s_tx.rate_mbps);
   new_run();
 
