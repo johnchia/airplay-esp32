@@ -33,6 +33,13 @@
 
 #define LT_FORMAT_AC3     1 /* one AC-3 frame, as the host sent it */
 #define LT_FORMAT_PATTERN 2 /* lt_pattern_fill(), standing in for PCM */
+#define LT_FORMAT_PCM     3 /* lt_pcm_head_t, then mono 16-bit samples */
+
+/* A PCM frame: this many bytes of lt_pcm_head_t, then the samples. */
+#define LT_PCM_HEAD 12
+/* Samples in a frame, as many as an AC-3 frame holds. */
+#define LT_PCM_SAMPLES 1536
+#define LT_PCM_FRAME   (LT_PCM_HEAD + LT_PCM_SAMPLES * 2)
 
 typedef struct {
   uint8_t format;
@@ -60,6 +67,21 @@ void lt_header_pack(const lt_header_t *h, uint8_t out[LT_HEADER_SIZE]);
  * ours or its fields do not fit together; `len` is the whole packet.
  */
 bool lt_header_parse(const uint8_t *pkt, size_t len, lt_header_t *h);
+
+typedef struct {
+  uint32_t rate_hz;
+  uint32_t pos; /**< the first sample's place in the stream */
+  /** What the samples are still to be scaled by: 32768 is full level. */
+  uint32_t gain_q15;
+} lt_pcm_head_t;
+
+void lt_pcm_head_pack(const lt_pcm_head_t *h, uint8_t out[LT_PCM_HEAD]);
+
+/**
+ * Read the head of a PCM frame of `len` bytes. False if the frame is too
+ * short, holds half a sample or gives a rate no output could run at.
+ */
+bool lt_pcm_head_parse(const uint8_t *frame, size_t len, lt_pcm_head_t *h);
 
 /** How many packets a frame of `frame_len` bytes takes. */
 unsigned lt_frag_count(size_t frame_len);

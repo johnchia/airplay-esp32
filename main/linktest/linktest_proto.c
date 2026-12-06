@@ -87,6 +87,22 @@ bool lt_header_parse(const uint8_t *pkt, size_t len, lt_header_t *h) {
   return payload == want;
 }
 
+void lt_pcm_head_pack(const lt_pcm_head_t *h, uint8_t out[LT_PCM_HEAD]) {
+  put32(out + 0, h->rate_hz);
+  put32(out + 4, h->pos);
+  put32(out + 8, h->gain_q15);
+}
+
+bool lt_pcm_head_parse(const uint8_t *frame, size_t len, lt_pcm_head_t *h) {
+  if (len <= LT_PCM_HEAD || (len - LT_PCM_HEAD) % 2 != 0) {
+    return false;
+  }
+  h->rate_hz = get32(frame + 0);
+  h->pos = get32(frame + 4);
+  h->gain_q15 = get32(frame + 8);
+  return h->rate_hz >= 8000 && h->rate_hz <= 192000 && h->gain_q15 <= 32768;
+}
+
 unsigned lt_frag_count(size_t frame_len) {
   return (unsigned)((frame_len + LT_MAX_FRAG - 1) / LT_MAX_FRAG);
 }

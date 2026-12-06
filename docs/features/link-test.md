@@ -91,6 +91,8 @@ the sender picks a new stream id and every listener starts its counts again.
 | `fec_parity` | 0–8 | Parity shards per frame. Any `fec_data` of the shards sent rebuild the frame (Reed-Solomon), so this many may be lost |
 | `run_channel` | 0–13 | The channel a board moves to while it is off its access point; 0 stays on the access point's |
 | `away_s` | 0–86400 | Leave the access point for this many seconds and listen on `run_channel`, then join again. For a run on another channel: send the listeners away first, then start a `standalone` sender with the same `run_channel`. A board that is away cannot be reached; its counts are there when it returns |
+| `audio` | 0/1 | On a USB-speaker sender: relay the host's audio as mono PCM for the listeners to play, in place of looking for AC-3. See [Playing audio](#playing-audio) |
+| `play_ms` | 40–500 | On a listener: how long after a sample reached the sender it is played. 120 unless set |
 | `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
 | `reset` | 1 | Zero this board's listener counts |
@@ -120,6 +122,53 @@ it can no longer keep up. `confirm` times each packet inside the driver, from be
 accepted to being confirmed sent: a histogram with bins under 1, 2, 5, 10, 15, 20, 30,
 40, 50, 60, 80, 100 and 150 ms, then the rest, and the longest in `max_us`. It means
 nothing after a radio stall.
+
+## Playing audio
+
+With `audio=1` a USB-speaker sender stops looking for AC-3 and relays what its
+host plays: 48 kHz stereo mixed to mono, in frames of 1,536 samples, as many as
+an AC-3 frame holds. A frame is 3,084 bytes every 32 ms, a fifth more than AC-3
+at 640 kbps. The sender plays nothing itself. Every listener that hears the
+frames plays them on both channels of its own output, at the volume AirPlay
+last left it.
+
+```
+lt audio=1 standalone=1 run_channel=1 tx_raw=1 fec_data=4 fec_parity=4 spacing_ms=1 tx_cap=4 give_up_ms=40
+```
+
+By `POST /api/linktest` or on the sender's UART console. With `standalone` the
+sender leaves the access point for channel 1 once its host starts to play, and
+joins again when the host has been silent for half a minute, so it can be
+reached between runs. Send the listeners to the same channel first with
+`run_channel` and `away_s`. Any player on the host will do; nothing
+has to be bit-exact.
+
+A listener places the sender's samples on its own clock by when their packets
+arrive: the quickest packet of each second gives one point, and a line through
+the last sixteen gives the offset and the drift. Each sample is played `play_ms`
+after it reached the sender. That has to cover the 32 ms a frame takes to fill,
+what the output holds ahead of the DAC (`output_us`, some tens of milliseconds)
+and the time the frame may spend on the link. Listeners work from the same packets, so they play together without
+talking to each other. The audio engine's drift servo keeps the output on the
+sender's sample clock, and a frame that did not arrive in time is silence.
+
+A pause of more than a fifth of a second in the host's stream starts a new run,
+and the listeners take about a second to find the clock again.
+
+`player` in a listener's status:
+
+| Field | Meaning |
+|---|---|
+| `playing`, `anchored`, `state` | Whether the output is taken, the clock found, and what the engine's scheduler is doing |
+| `frames`, `frames_late` | Whole frames taken, and those that became whole only after their first sample was due |
+| `lead_min_us`, `lead_avg_us` | How long before that moment frames became whole. A frame with less than `output_us` in hand is partly too late to play |
+| `output_us` | What the output holds ahead of the DAC |
+| `clock_ppm` | How much faster this board's clock runs than the sender's sample clock |
+| `concealed_samples`, `conceal_events` | Silence played in place of audio that was not there |
+| `blocks_refused` | Thirds of a frame that arrived too late to play |
+| `servo_trims`, `servo_steps`, `playout_error_samples` | The drift servo's corrections and its present error |
+
+The sender reports `audio_frames`, the frames it made from the host's stream.
 
 ## What a listener reports
 

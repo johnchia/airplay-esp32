@@ -17,6 +17,7 @@
 
 #include "ac3_frame.h"
 #include "iec61937.h"
+#include "linktest_player.h"
 #include "linktest_proto.h"
 #include "linktest_rx.h"
 #include "wifi.h"
@@ -67,6 +68,10 @@ static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
 // What send_packet() answers when the cap on packets in the driver is
 // reached: nothing was handed over, and the packet waits like a refused one.
 #define LT_ERR_HELD ESP_ERR_NOT_FINISHED
+// The USB host silent for this long and its audio starts a new stream.
+#define AUDIO_GAP_US 200000
+// And for this long, a sender that left its access point joins it again.
+#define AUDIO_IDLE_US 30000000
 // A packet unconfirmed for this long is taken to be lost to the count.
 #define CAP_STUCK_US    500000
 #define CHANNEL_MOVE_US 5000000
@@ -107,6 +112,7 @@ typedef struct {
   uint32_t ac3_ok;
   uint32_t ac3_crc_fail;
   uint16_t ac3_kbps;
+  uint32_t audio_frames; // PCM frames made from the USB host's stream
   uint32_t frames_queued;
   uint32_t frames_sent; // every copy handed over
   uint32_t packets_sent;
@@ -155,7 +161,9 @@ static struct {
   uint8_t fec_data;      // erasure code: data shards per frame, 0 for copies
   uint8_t fec_parity;    // and parity shards
   uint8_t run_channel;   // channel to use while off the access point, 0: its
-  int64_t away_until_us; // a listener's leave of absence ends then
+  bool audio;            // relay the USB host's stream as mono PCM frames
+  volatile int64_t audio_last_us; // when the host last sent any
+  int64_t away_until_us;          // a listener's leave of absence ends then
 
   // The run.
   uint16_t stream_id;
@@ -710,8 +718,12 @@ static void on_raw_sent(const esp_80211_tx_info_t *info) {
 static void go_standalone(bool running) {
   static bool away;
   static uint8_t home_channel;
+  // A board relaying audio stays away while its host keeps playing.
+  int64_t now = esp_timer_get_time();
+  bool relaying = s_tx.audio && s_tx.audio_last_us != 0 &&
+                  now - s_tx.audio_last_us < AUDIO_IDLE_US;
   bool want =
-      (running && s_tx.standalone) || esp_timer_get_time() < s_tx.away_until_us;
+      ((running || relaying) && s_tx.standalone) || now < s_tx.away_until_us;
   if (want && !away) {
     wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
     esp_wifi_get_channel(&home_channel, &second);
@@ -783,6 +795,7 @@ static void watch_radio(int64_t now) {
   last_confirmed = confirmed;
 
   go_standalone(running);
+  linktest_player_tick();
   if (running && ++quiet_s >= 5) {
     quiet_s = 0;
     uint8_t ch = 0;
@@ -864,8 +877,67 @@ static void on_burst(void *ctx, uint8_t type, const uint8_t *payload,
   xSemaphoreGive(s_tx.lock);
 }
 
+// The host's stereo stream as mono PCM frames (`audio`), on the USB speaker
+// task. The frames hold as many samples as an AC-3 frame and go out like one.
+static void audio_feed(const uint8_t *data, size_t len, int64_t now) {
+  static uint8_t frame[LT_PCM_FRAME];
+  static size_t samples;
+  static int64_t last_us;
+  static uint16_t stream_id;
+  bool fresh = now - last_us > AUDIO_GAP_US;
+  last_us = now;
+  s_tx.audio_last_us = now;
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  if (fresh || stream_id != s_tx.stream_id) {
+    // Listeners place the samples by when they arrive, which a pause in
+    // the stream breaks: after one, they are told to start over.
+    if (fresh) {
+      new_run();
+    }
+    stream_id = s_tx.stream_id;
+    samples = 0;
+  }
+  xSemaphoreGive(s_tx.lock);
+  for (size_t i = 0; i + 4 <= len; i += 4) {
+    int32_t left = (int16_t)(data[i] | (data[i + 1] << 8));
+    int32_t right = (int16_t)(data[i + 2] | (data[i + 3] << 8));
+    int32_t mono = (left + right) / 2;
+    uint8_t *out = frame + LT_PCM_HEAD + samples * 2;
+    out[0] = (uint8_t)mono;
+    out[1] = (uint8_t)(mono >> 8);
+    if (++samples < LT_PCM_SAMPLES) {
+      continue;
+    }
+    samples = 0;
+    xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+    tx_rec_t *rec = s_tx.pcm_running ? NULL : rec_alloc();
+    if (rec != NULL) {
+      // The frame's number is its place in the stream for the listeners.
+      lt_pcm_head_t head = {.rate_hz = CONFIG_UAC_SAMPLE_RATE,
+                            .pos = rec->frame_no * LT_PCM_SAMPLES,
+                            .gain_q15 = 32768};
+      lt_pcm_head_pack(&head, frame);
+      rec->format = LT_FORMAT_PCM;
+      rec->len = LT_PCM_FRAME;
+      rec->frame_us = (uint32_t)now;
+      rec->due_us = now;
+      memcpy(rec->data, frame, LT_PCM_FRAME);
+      s_tx.n.audio_frames++;
+    } else if (!s_tx.pcm_running) {
+      // The table is full: these samples are gone, but keep their place.
+      s_tx.next_frame_no++;
+    }
+    xSemaphoreGive(s_tx.lock);
+  }
+}
+
 void linktest_usb_feed(const uint8_t *data, size_t len) {
-  if (s_ready) {
+  if (!s_ready) {
+    return;
+  }
+  if (s_tx.audio) {
+    audio_feed(data, len, esp_timer_get_time());
+  } else {
     iec61937_feed(s_tx.parser, data, len);
   }
 }
@@ -882,6 +954,10 @@ static void on_frame(void *ctx, const lt_header_t *h, const uint8_t *frame,
     if (!lt_pattern_check(frame, len, h->frame_no)) {
       s_rx.x.pattern_fail++;
     }
+    return;
+  }
+  if (h->format == LT_FORMAT_PCM) {
+    linktest_player_frame(h, frame, len);
     return;
   }
   if (h->format != LT_FORMAT_AC3) {
@@ -948,6 +1024,11 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data,
     s_rx.x.have_prev = true;
     s_rx.x.prev_us = now;
     s_rx.x.prev_tx_us = h.tx_us;
+    if (h.format == LT_FORMAT_PCM && h.frame_len > LT_PCM_HEAD) {
+      // The radio stamps arrivals with a clock of its own, a steady way off
+      // this one: the quickest callback so far stands for the difference.
+      linktest_player_packet(&h, now - (lag - s_rx.x.cb_lag_min_us));
+    }
   }
   lt_rx_packet(s_rx.rx, data, (size_t)len, mac_us, (uint32_t)now, rssi);
   xSemaphoreGive(s_rx.lock);
@@ -1113,6 +1194,14 @@ esp_err_t linktest_set(const char *key, int value) {
     } else {
       err = ESP_ERR_INVALID_ARG;
     }
+  } else if (strcmp(key, "audio") == 0) {
+    s_tx.audio = value != 0;
+  } else if (strcmp(key, "play_ms") == 0) {
+    if (value >= 40 && value <= 500) {
+      linktest_player_set_delay_ms(value);
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
   } else if (strcmp(key, "diag_s") == 0) {
     if (value >= 0 && value <= 3600) {
       s_tx.diag_s = (uint16_t)value;
@@ -1240,6 +1329,8 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "fec_data", s_tx.fec_data);
   cJSON_AddNumberToObject(o, "fec_parity", s_tx.fec_parity);
   cJSON_AddNumberToObject(o, "run_channel", s_tx.run_channel);
+  cJSON_AddBoolToObject(o, "audio", s_tx.audio);
+  cJSON_AddNumberToObject(o, "audio_frames", n.audio_frames);
   cJSON_AddNumberToObject(o, "lock_max_us", n.lock_max_us);
   cJSON_AddNumberToObject(o, "lock_wait_max_us", n.lock_wait_max_us);
   cJSON *confirm = cJSON_AddObjectToObject(o, "confirm");
@@ -1267,7 +1358,12 @@ static void add_listener(cJSON *root) {
   snprintf(text, sizeof(text), MACSTR, MAC2STR(x.sender));
   cJSON_AddStringToObject(o, "sender", text);
   cJSON_AddStringToObject(o, "format",
-                          st.format == LT_FORMAT_AC3 ? "ac3" : "pattern");
+                          st.format == LT_FORMAT_AC3   ? "ac3"
+                          : st.format == LT_FORMAT_PCM ? "pcm"
+                                                       : "pattern");
+  if (st.format == LT_FORMAT_PCM) {
+    linktest_player_status(cJSON_AddObjectToObject(o, "player"));
+  }
   cJSON_AddNumberToObject(o, "streams", st.streams);
   cJSON_AddNumberToObject(o, "copies", st.copy_count);
   cJSON_AddNumberToObject(o, "spacing_ms", st.spacing_ms);

@@ -13,7 +13,8 @@
  * see docs/features/link-test.md.
  *
  * Every board listens. A board becomes the sender when its USB host sends
- * IEC 61937 bursts, or when it is told to start a PCM run.
+ * IEC 61937 bursts, or when it is told to start a PCM run or to relay its
+ * host's audio (`audio`), which the listeners then play.
  */
 
 /** Start ESP-NOW and the test's tasks. Wi-Fi must already be started. */
@@ -53,6 +54,10 @@ char *linktest_status_json(void);
  *   fec_parity    0-8   parity shards added; any fec_data of the lot rebuild
  *   run_channel   0-13  channel to use while off the access point; 0 its own
  *   away_s        leave the access point for this long, to listen elsewhere
+ *   audio         0/1   relay the USB host's audio as mono PCM frames, for
+ *                       the listeners to play (linktest_player.h)
+ *   play_ms       40-500  a listener plays a sample this long after it
+ *                       reached the sender (120)
  *   diag_s        0-3600  print the Wi-Fi driver's counts this often in a run
  *   pcm_seconds   start a PCM run of this length; 0 stops one
  *   reset         1     zero this board's listener counts

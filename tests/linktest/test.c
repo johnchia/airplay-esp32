@@ -7,6 +7,7 @@
 
 #include "ac3_frame.h"
 #include "iec61937.h"
+#include "linktest_clock.h"
 #include "linktest_proto.h"
 #include "linktest_rx.h"
 
@@ -560,6 +561,123 @@ static void test_fec(void) {
   CHECK(!lt_header_parse(pkt, len, &h), "too many data shards");
 }
 
+static void test_pcm_head(void) {
+  uint8_t frame[LT_PCM_FRAME] = {0};
+  lt_pcm_head_t in = {.rate_hz = 48000, .pos = 0x89ABCDEF, .gain_q15 = 12345};
+  lt_pcm_head_t out;
+  lt_pcm_head_pack(&in, frame);
+  CHECK(lt_pcm_head_parse(frame, sizeof(frame), &out), "PCM head parses");
+  CHECK(out.rate_hz == in.rate_hz && out.pos == in.pos &&
+            out.gain_q15 == in.gain_q15,
+        "PCM head round trip");
+  CHECK(!lt_pcm_head_parse(frame, LT_PCM_HEAD, &out), "PCM head, no samples");
+  CHECK(!lt_pcm_head_parse(frame, sizeof(frame) - 1, &out),
+        "PCM head, half a sample");
+  in.rate_hz = 0;
+  lt_pcm_head_pack(&in, frame);
+  CHECK(!lt_pcm_head_parse(frame, sizeof(frame), &out), "PCM head, no rate");
+  in.rate_hz = 48000;
+  in.gain_q15 = 40000;
+  lt_pcm_head_pack(&in, frame);
+  CHECK(!lt_pcm_head_parse(frame, sizeof(frame), &out), "PCM head, gain");
+  // A frame fits four shards of one packet each.
+  CHECK(LT_PCM_FRAME <= LT_MAX_FRAME &&
+            lt_fec_shard_len(LT_PCM_FRAME, 4) <= LT_MAX_FRAG,
+        "PCM frame fits its shards");
+}
+
+static uint32_t track_rand(uint32_t *x) {
+  *x ^= *x << 13;
+  *x ^= *x >> 17;
+  *x ^= *x << 5;
+  return *x;
+}
+
+// Observations every 4 ms, each late by a delay that is usually a fraction of
+// a millisecond and sometimes tens, seen by a clock `ppm` fast and `offset`
+// ahead. Returns the worst error of the map over the last ten seconds.
+static int64_t track_run_busy(lt_track_t *t, double ppm, int64_t offset,
+                              int seconds, int64_t x_start, bool busy) {
+  uint32_t r = 0x1234567;
+  int64_t worst = 0;
+  for (int i = 0; i < seconds * 250; i++) {
+    int64_t x = x_start + (int64_t)i * 4000;
+    int64_t truth = x + offset + (int64_t)((double)(x - x_start) * ppm * 1e-6);
+    uint32_t v = track_rand(&r);
+    int64_t delay = 150 + v % 600;
+    if (v % 16 == 0) {
+      delay += (v >> 8) % 40000;
+    }
+    if (busy && i / 250 % 7 == 3) {
+      // A second in which nothing got through quickly.
+      delay += 4000;
+    }
+    lt_track_add(t, x, truth + delay);
+    if (t->valid && i >= (seconds - 10) * 250) {
+      int64_t err = lt_track_map(t, x) - (truth + 150);
+      if (err < 0) {
+        err = -err;
+      }
+      if (err > worst) {
+        worst = err;
+      }
+    }
+  }
+  return worst;
+}
+
+static int64_t track_run(lt_track_t *t, double ppm, int64_t offset, int seconds,
+                         int64_t x_start) {
+  return track_run_busy(t, ppm, offset, seconds, x_start, false);
+}
+
+static void test_track(void) {
+  lt_track_t t;
+  lt_track_init(&t, 1000000);
+  CHECK(!t.valid, "track starts with no answer");
+  for (int i = 0; i < LT_TRACK_FIRST - 1; i++) {
+    lt_track_add(&t, i * 4000, i * 4000 + 777);
+  }
+  CHECK(!t.valid, "track waits for enough observations");
+  lt_track_add(&t, 31 * 4000, 31 * 4000 + 777);
+  CHECK(t.valid && lt_track_map(&t, 500000) == 500777, "first answer");
+
+  static const double PPM[] = {0, 40, -40, 300, -300};
+  for (unsigned i = 0; i < sizeof(PPM) / sizeof(PPM[0]); i++) {
+    lt_track_init(&t, 1000000);
+    int64_t worst = track_run(&t, PPM[i], 123456789, 40, 5000000000LL);
+    if (worst > 120) {
+      printf("FAIL: track at %g ppm is %lld us out\n", PPM[i],
+             (long long)worst);
+      failures++;
+    }
+    double got = lt_track_ppm(&t);
+    if (got < PPM[i] - 15 || got > PPM[i] + 15) {
+      printf("FAIL: track at %g ppm reads %g\n", PPM[i], got);
+      failures++;
+    }
+    int64_t x = 5000000000LL + 39000000;
+    int64_t back = lt_track_unmap(&t, lt_track_map(&t, x)) - x;
+    CHECK(back >= -2 && back <= 2, "unmap undoes map");
+  }
+
+  // Whole seconds of a busy channel do not move the line.
+  lt_track_init(&t, 1000000);
+  int64_t busy_worst = track_run_busy(&t, 40, 1000, 60, 5000000000LL, true);
+  CHECK(busy_worst <= 150, "track through busy seconds");
+  CHECK(lt_track_ppm(&t) > 25 && lt_track_ppm(&t) < 55,
+        "drift through busy seconds");
+
+  // Another stream: its times start again and the offset is another.
+  lt_track_init(&t, 1000000);
+  track_run(&t, 40, 1000, 20, 5000000000LL);
+  int64_t worst = track_run(&t, 40, 900000000, 20, 0);
+  CHECK(worst <= 120, "track starts over for a new stream");
+  // And so does a stream that went quiet for a while.
+  worst = track_run(&t, 40, 5000, 20, 60000000);
+  CHECK(worst <= 120, "track starts over after a silence");
+}
+
 int main(int argc, char **argv) {
   const char *dir = argc > 1 ? argv[1] : ".";
   test_ac3(dir, "fixture-384.ac3", 384, 1536);
@@ -568,6 +686,8 @@ int main(int argc, char **argv) {
   test_header();
   test_rx();
   test_fec();
+  test_pcm_head();
+  test_track();
   free(rx);
   if (failures != 0) {
     printf("%d FAILED\n", failures);
