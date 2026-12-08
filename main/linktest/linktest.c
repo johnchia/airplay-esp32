@@ -42,7 +42,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM
+#if CONFIG_ESP_CONSOLE_UART_DEFAULT || CONFIG_ESP_CONSOLE_UART_CUSTOM || \
+    CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
 #include "esp_console.h"
 #define LINKTEST_CONSOLE 1
 #endif
@@ -68,6 +69,12 @@ static const uint8_t BROADCAST[ESP_NOW_ETH_ALEN] = {0xFF, 0xFF, 0xFF,
 // What send_packet() answers when the cap on packets in the driver is
 // reached: nothing was handed over, and the packet waits like a refused one.
 #define LT_ERR_HELD ESP_ERR_NOT_FINISHED
+// The rate a USB host sends at, where the chip can be a USB speaker at all.
+#ifdef CONFIG_UAC_SAMPLE_RATE
+#define AUDIO_RATE_HZ CONFIG_UAC_SAMPLE_RATE
+#else
+#define AUDIO_RATE_HZ CONFIG_OUTPUT_SAMPLE_RATE_HZ
+#endif
 // The USB host silent for this long and its audio starts a new stream.
 #define AUDIO_GAP_US 200000
 // And for this long, a sender that left its access point joins it again.
@@ -271,8 +278,25 @@ static esp_err_t apply_rate(uint8_t mbps) {
   default:
     return ESP_ERR_INVALID_ARG;
   }
-  // The raw path has its own rate setting, kept the same.
-  esp_err_t raw = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, cfg.rate);
+  // The raw path has its own rate setting, kept the same. On 5 GHz it has to
+  // be told that the rate is an 802.11a one, or the radio falls back to
+  // 6 Mbps.
+  uint8_t channel = 0;
+  wifi_second_chan_t second = WIFI_SECOND_CHAN_NONE;
+  esp_wifi_get_channel(&channel, &second);
+  esp_err_t raw;
+  if (channel > 14) {
+#if CONFIG_SOC_WIFI_SUPPORT_5G
+    wifi_tx_rate_config_t raw_cfg = {.phymode = WIFI_PHY_MODE_11A,
+                                     .rate = cfg.rate};
+    raw = esp_wifi_config_80211_tx(WIFI_IF_STA, &raw_cfg);
+    cfg.phymode = WIFI_PHY_MODE_11A;
+#else
+    raw = ESP_ERR_NOT_SUPPORTED;
+#endif
+  } else {
+    raw = esp_wifi_config_80211_tx_rate(WIFI_IF_STA, cfg.rate);
+  }
   if (raw != ESP_OK) {
     ESP_LOGW(TAG, "Raw send rate not set: %s", esp_err_to_name(raw));
   }
@@ -717,6 +741,7 @@ static void on_raw_sent(const esp_80211_tx_info_t *info) {
 // access point during the run.
 static void go_standalone(bool running) {
   static bool away;
+  static bool had_ap;
   static uint8_t home_channel;
   // A board relaying audio stays away while its host keeps playing.
   int64_t now = esp_timer_get_time();
@@ -732,8 +757,18 @@ static void go_standalone(bool running) {
       home_channel = s_tx.run_channel;
     }
     wifi_hold_offline(true);
+    // A board with no network stored runs its own access point for setting
+    // one up, and that keeps the radio on its channel.
+    wifi_mode_t mode = WIFI_MODE_STA;
+    had_ap = esp_wifi_get_mode(&mode) == ESP_OK && mode == WIFI_MODE_APSTA;
+    if (had_ap) {
+      esp_wifi_set_mode(WIFI_MODE_STA);
+    }
     ESP_LOGI(TAG, "Left the access point, to be on channel %u", home_channel);
   } else if (!want && away) {
+    if (had_ap) {
+      esp_wifi_set_mode(WIFI_MODE_APSTA);
+    }
     wifi_hold_offline(false);
     ESP_LOGI(TAG, "Joining the access point again");
   } else if (away && !wifi_is_connected()) {
@@ -745,6 +780,8 @@ static void go_standalone(bool running) {
                home_channel,
                esp_err_to_name(
                    esp_wifi_set_channel(home_channel, WIFI_SECOND_CHAN_NONE)));
+      // The rate is set for a band, so again on the new channel.
+      s_tx.rate_err = apply_rate(s_tx.rate_mbps);
     }
   }
   away = want;
@@ -913,7 +950,7 @@ static void audio_feed(const uint8_t *data, size_t len, int64_t now) {
     tx_rec_t *rec = s_tx.pcm_running ? NULL : rec_alloc();
     if (rec != NULL) {
       // The frame's number is its place in the stream for the listeners.
-      lt_pcm_head_t head = {.rate_hz = CONFIG_UAC_SAMPLE_RATE,
+      lt_pcm_head_t head = {.rate_hz = AUDIO_RATE_HZ,
                             .pos = rec->frame_no * LT_PCM_SAMPLES,
                             .gain_q15 = 32768};
       lt_pcm_head_pack(&head, frame);
@@ -1092,6 +1129,12 @@ static void decode_task(void *arg) {
 // Settings
 // ============================================================================
 
+// 2.4 GHz, or 5 GHz on a chip that has it; the radio refuses what it cannot
+// use.
+static bool channel_ok(int channel) {
+  return (channel >= 1 && channel <= 13) || (channel >= 36 && channel <= 177);
+}
+
 esp_err_t linktest_set(const char *key, int value) {
   if (!s_ready) {
     return ESP_ERR_INVALID_STATE;
@@ -1149,7 +1192,7 @@ esp_err_t linktest_set(const char *key, int value) {
       err = ESP_ERR_INVALID_ARG;
     }
   } else if (strcmp(key, "channel") == 0) {
-    err = value >= 1 && value <= 13
+    err = channel_ok(value)
               ? esp_wifi_set_channel((uint8_t)value, WIFI_SECOND_CHAN_NONE)
               : ESP_ERR_INVALID_ARG;
   } else if (strcmp(key, "standalone") == 0) {
@@ -1183,7 +1226,7 @@ esp_err_t linktest_set(const char *key, int value) {
       err = ESP_ERR_INVALID_ARG;
     }
   } else if (strcmp(key, "run_channel") == 0) {
-    if (value >= 0 && value <= 13) {
+    if (value == 0 || channel_ok(value)) {
       s_tx.run_channel = (uint8_t)value;
     } else {
       err = ESP_ERR_INVALID_ARG;
@@ -1194,8 +1237,19 @@ esp_err_t linktest_set(const char *key, int value) {
     } else {
       err = ESP_ERR_INVALID_ARG;
     }
+  } else if (strcmp(key, "country") == 0) {
+    // Fixed, not taken from whatever access point is heard.
+    static const char *const CODES[] = {"01", "CA", "US"};
+    err = value >= 0 && value <= 2
+              ? esp_wifi_set_country_code(CODES[value], false)
+              : ESP_ERR_INVALID_ARG;
+  } else if (strcmp(key, "tx_power") == 0) {
+    err = value >= 8 && value <= 84 ? esp_wifi_set_max_tx_power((int8_t)value)
+                                    : ESP_ERR_INVALID_ARG;
   } else if (strcmp(key, "audio") == 0) {
     s_tx.audio = value != 0;
+  } else if (strcmp(key, "play") == 0) {
+    linktest_player_set_play(value != 0);
   } else if (strcmp(key, "play_ms") == 0) {
     if (value >= 40 && value <= 500) {
       linktest_player_set_delay_ms(value);
@@ -1440,6 +1494,15 @@ char *linktest_status_json(void) {
     esp_wifi_get_channel(&channel, &second);
     cJSON_AddNumberToObject(root, "channel", channel);
     cJSON_AddBoolToObject(root, "wifi_connected", wifi_is_connected());
+    char country[3] = "";
+    if (esp_wifi_get_country_code(country) == ESP_OK) {
+      country[2] = '\0';
+      cJSON_AddStringToObject(root, "country", country);
+    }
+    int8_t power = 0;
+    if (esp_wifi_get_max_tx_power(&power) == ESP_OK) {
+      cJSON_AddNumberToObject(root, "tx_power", power);
+    }
     uint32_t version = 0;
     esp_now_get_version(&version);
     cJSON_AddNumberToObject(root, "espnow_version", version);
@@ -1489,17 +1552,24 @@ static void console_start(void) {
   esp_console_repl_t *repl = NULL;
   esp_console_repl_config_t repl_config = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
   repl_config.prompt = "lt>";
+#if CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG
+  esp_console_dev_usb_serial_jtag_config_t dev_config =
+      ESP_CONSOLE_DEV_USB_SERIAL_JTAG_CONFIG_DEFAULT();
+  esp_err_t made =
+      esp_console_new_repl_usb_serial_jtag(&dev_config, &repl_config, &repl);
+#else
   esp_console_dev_uart_config_t uart_config =
       ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+  esp_err_t made = esp_console_new_repl_uart(&uart_config, &repl_config, &repl);
+#endif
   const esp_console_cmd_t cmd = {
       .command = "lt",
       .help = "Link test: status, or key=value settings",
       .func = console_lt,
   };
-  if (esp_console_new_repl_uart(&uart_config, &repl_config, &repl) != ESP_OK ||
-      esp_console_cmd_register(&cmd) != ESP_OK ||
+  if (made != ESP_OK || esp_console_cmd_register(&cmd) != ESP_OK ||
       esp_console_start_repl(repl) != ESP_OK) {
-    ESP_LOGW(TAG, "No UART console for the link test");
+    ESP_LOGW(TAG, "No console for the link test");
   }
 }
 #endif

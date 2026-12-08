@@ -53,6 +53,7 @@ static struct {
   volatile bool anchored;
   volatile int64_t last_frame_us;
   volatile int32_t delay_us;
+  volatile bool muted; // count the frames but leave the output alone
   uint32_t epoch;
   bool engine_ready;
   uint32_t engine_rate;
@@ -191,6 +192,15 @@ static bool engine_start(uint32_t rate_hz) {
 
 void linktest_player_tick(void) {
   int64_t now = esp_timer_get_time();
+  if (s.muted) {
+    // As if the stream had gone quiet; it starts again when let.
+    if (s.running) {
+      s.last_frame_us = now - IDLE_US - 1;
+      s.need_start = false;
+    } else {
+      return;
+    }
+  }
   if (s.need_start) {
     uint32_t rate_hz = s.rate_hz;
     if (!engine_start(rate_hz)) {
@@ -225,6 +235,13 @@ void linktest_player_tick(void) {
   }
 }
 
+void linktest_player_set_play(bool play) {
+  s.muted = !play;
+  if (play && s.have_stream) {
+    s.need_start = true;
+  }
+}
+
 void linktest_player_set_delay_ms(int ms) {
   s.delay_us = ms * 1000;
 }
@@ -233,6 +250,7 @@ void linktest_player_status(cJSON *obj) {
   lt_track_t fit;
   bool valid = fit_get(&fit);
   player_counts_t n = s.n;
+  cJSON_AddBoolToObject(obj, "play", !s.muted);
   cJSON_AddBoolToObject(obj, "playing", s.running);
   cJSON_AddBoolToObject(obj, "anchored", s.anchored);
   cJSON_AddNumberToObject(obj, "play_ms", s.delay_us / 1000);

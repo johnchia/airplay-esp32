@@ -77,7 +77,7 @@ the sender picks a new stream id and every listener starts its counts again.
 | `spacing_ms` | 0–30 | Gap between those copies |
 | `rate` | 1, 6, 9, 12, 18, 24, 36, 48, 54 | PHY rate in Mbps. `rate_result` in the status says whether the radio accepted it |
 | `decode` | 0, 1 | Decode received AC-3 to measure the load (listener) |
-| `channel` | 1–13 | Radio channel, only while the board is not joined to an access point |
+| `channel` | 1–13, 36–177 | Radio channel, only while the board is not joined to an access point |
 | `pcm_slots` | 1–6 | Mono 48 kHz 16-bit channels in a pattern run's frames |
 | `pcm_frame_ms` | 2–5 | Length of those frames |
 | `pat_bytes` | 0–3840 | Frame size for a pattern run in place of the PCM size; 0 goes back to it |
@@ -89,9 +89,12 @@ the sender picks a new stream id and every listener starts its counts again.
 | `give_up_ms` | 1–200 | A copy or shard this late against its own time is skipped. 20 unless set |
 | `fec_data` | 0–8 | Use an erasure code instead of copies: each frame is cut into this many equal packets ("shards") and sent once, with `fec_parity` parity shards after them and `spacing_ms` between one shard and the next. 0 sends copies as before. A frame of 2,560 bytes in four shards makes 640-byte packets; a shard must fit one packet, so a long frame needs enough of them |
 | `fec_parity` | 0–8 | Parity shards per frame. Any `fec_data` of the shards sent rebuild the frame (Reed-Solomon), so this many may be lost |
-| `run_channel` | 0–13 | The channel a board moves to while it is off its access point; 0 stays on the access point's |
+| `run_channel` | 0, 1–13, 36–177 | The channel a board moves to while it is off its access point; 0 stays on the access point's |
 | `away_s` | 0–86400 | Leave the access point for this many seconds and listen on `run_channel`, then join again. For a run on another channel: send the listeners away first, then start a `standalone` sender with the same `run_channel`. A board that is away cannot be reached; its counts are there when it returns |
+| `country` | 0, 1, 2 | Regulatory domain, fixed and not taken from an access point: 0 the world-wide default ("01"), 1 Canada, 2 the United States. It decides which channels and how much power the radio allows. The status shows the code in force |
+| `tx_power` | 8–84 | The most the radio may transmit, in quarter dBm (84 is 21 dBm). The status shows the value in force |
 | `audio` | 0/1 | On a USB-speaker sender: relay the host's audio as mono PCM for the listeners to play, in place of looking for AC-3. See [Playing audio](#playing-audio) |
+| `play` | 0/1 | On a listener: play the audio it hears, on unless turned off. Off, it counts the frames and leaves its output alone, which shows what playing costs the link |
 | `play_ms` | 40–500 | On a listener: how long after a sample reached the sender it is played. 120 unless set |
 | `diag_s` | 0–3600 | Print the Wi-Fi driver's own counts to the console this often during a run; 0 for never |
 | `pcm_seconds` | 0–86400 | Start a pattern run of this length; 0 stops one |
@@ -99,9 +102,13 @@ the sender picks a new stream id and every listener starts its counts again.
 
 The defaults are two copies 5 ms apart at 24 Mbps.
 
-A sender that is off Wi-Fi takes the same settings on its UART console: `lt` prints the
-status and `lt copies=3 rate=12` changes settings. A USB-speaker build has its console on
-UART0, since USB is the audio device.
+A board that is off Wi-Fi takes the same settings on its console: `lt` prints the
+status and `lt copies=3 rate=12` changes settings. The console is wherever the build
+puts it, UART0 or the USB serial port; a USB-speaker build has it on UART0, since USB
+is the audio device. A board with no network stored can run the whole test this way:
+`away_s` or `standalone` also shuts its set-up access point while it is away.
+
+Channels 36 and up are 5 GHz, on a chip that has it (ESP32-C5).
 
 ## Raw PCM limit
 

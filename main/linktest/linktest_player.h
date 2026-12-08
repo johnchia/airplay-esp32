@@ -36,4 +36,11 @@ void linktest_player_tick(void);
 /** How long after a sample reached the sender it is played, 40 to 500 ms. */
 void linktest_player_set_delay_ms(int ms);
 
+/**
+ * Whether to play at all. Off, the frames are still counted and the clock
+ * still followed, with the output left to AirPlay: a listener that tells
+ * what playing itself costs the link.
+ */
+void linktest_player_set_play(bool play);
+
 void linktest_player_status(cJSON *obj);
