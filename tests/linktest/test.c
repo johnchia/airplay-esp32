@@ -202,7 +202,7 @@ static void test_header(void) {
   printf("Packet header\n");
   CHECK(lt_frag_count(1) == 1 && lt_frag_count(LT_MAX_FRAG) == 1 &&
             lt_frag_count(LT_MAX_FRAG + 1) == 2 && lt_frag_count(2560) == 2 &&
-            lt_frag_count(LT_MAX_FRAME) == 3,
+            lt_frag_count(3840) == 3 && lt_frag_count(LT_MAX_FRAME) == 5,
         "fragment counts");
 
   uint8_t frame[2560];

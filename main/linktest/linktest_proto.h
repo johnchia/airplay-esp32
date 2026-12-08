@@ -25,10 +25,11 @@
  * within the 1500 bytes esp_wifi_80211_tx() takes (the `tx_raw` path). */
 #define LT_MAX_PACKET 1426
 #define LT_MAX_FRAG   (LT_MAX_PACKET - LT_HEADER_SIZE)
-#define LT_MAX_FRAME  3840
+/* Room for a stereo 16-bit PCM frame: LT_PCM_SAMPLES pairs plus the head. */
+#define LT_MAX_FRAME  6400
 /* Room for a frame cut into shards, the last one padded. */
 #define LT_MAX_SHARDED (LT_MAX_FRAME + LT_FEC_MAX_DATA)
-#define LT_MAX_FRAGS   3
+#define LT_MAX_FRAGS   5
 #define LT_MAX_COPIES  4
 
 #define LT_FORMAT_AC3     1 /* one AC-3 frame, as the host sent it */

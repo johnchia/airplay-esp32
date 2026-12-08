@@ -41,7 +41,8 @@ char *linktest_status_json(void);
  *   channel       1-13, 36-177  only while not joined to an access point
  *   pcm_slots     1-6   mono 48 kHz 16-bit channels in a PCM run's frames
  *   pcm_frame_ms  2-5   length of those frames
- *   pat_bytes     0-3840  frame size for the run instead, 0 for the PCM size
+ *   pat_bytes     0-6400  frame size for the run instead, 0 for the PCM size
+ *                         (6144 and 32: stereo 16-bit PCM at 48 kHz)
  *   pat_period_ms 2-100   and how often one is sent (2560 and 32: AC-3)
  *   standalone    0/1   leave the access point while a run lasts
  *   tx_lock       0/1   hold the Wi-Fi driver's lock across each send (on)

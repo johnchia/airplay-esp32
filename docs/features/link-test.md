@@ -80,14 +80,14 @@ the sender picks a new stream id and every listener starts its counts again.
 | `channel` | 1–13, 36–177 | Radio channel, only while the board is not joined to an access point |
 | `pcm_slots` | 1–6 | Mono 48 kHz 16-bit channels in a pattern run's frames |
 | `pcm_frame_ms` | 2–5 | Length of those frames |
-| `pat_bytes` | 0–3840 | Frame size for a pattern run in place of the PCM size; 0 goes back to it |
+| `pat_bytes` | 0–6400 | Frame size for a pattern run in place of the PCM size; 0 goes back to it. 6144 every 32 ms is the rate of stereo 16-bit PCM at 48 kHz |
 | `pat_period_ms` | 2–100 | How often such a frame is sent. 2,560 bytes every 32 ms puts the same packets on air as AC-3 at 640 kbps |
 | `standalone` | 0/1 | Leave the access point while a pattern run lasts, staying on its channel, and join again afterwards. The sender cannot be reached until the run ends |
 | `tx_lock` | 0/1 | Hold the Wi-Fi driver's own lock across each send, on unless turned off. It closes a race in the driver that leaves its transmit queue broken (ESP-IDF issues 18682 and 19269). `lock_max_us` and `lock_wait_max_us` in the status are the longest a send held the lock and waited for it |
 | `tx_raw` | 0/1 | Build the same frame by hand and send it with `esp_wifi_80211_tx()` instead of `esp_now_send()`. That call takes the driver's lock itself, so `tx_lock` does nothing while this is on. Listeners see no difference. |
 | `tx_cap` | 0–32 | The most packets the sender leaves in the Wi-Fi driver at once; 0 for no limit, where the driver takes up to 32. A packet the driver holds cannot be taken back, so with a low cap a busy channel leaves the backlog on the sender, which can skip what has gone stale. The sender reports `send_held`, the times a packet waited for the cap, and `inflight_max` |
 | `give_up_ms` | 1–200 | A copy or shard this late against its own time is skipped. 20 unless set |
-| `fec_data` | 0–8 | Use an erasure code instead of copies: each frame is cut into this many equal packets ("shards") and sent once, with `fec_parity` parity shards after them and `spacing_ms` between one shard and the next. 0 sends copies as before. A frame of 2,560 bytes in four shards makes 640-byte packets; a shard must fit one packet, so a long frame needs enough of them |
+| `fec_data` | 0–8 | Use an erasure code instead of copies: each frame is cut into this many equal packets ("shards") and sent once, with `fec_parity` parity shards after them and `spacing_ms` between one shard and the next. 0 sends copies as before. A frame of 2,560 bytes in four shards makes 640-byte packets; a shard must fit one packet (1,398 bytes), so a long frame needs enough of them: a 6,144-byte stereo PCM frame needs at least five |
 | `fec_parity` | 0–8 | Parity shards per frame. Any `fec_data` of the shards sent rebuild the frame (Reed-Solomon), so this many may be lost |
 | `run_channel` | 0, 1–13, 36–177 | The channel a board moves to while it is off its access point; 0 stays on the access point's |
 | `away_s` | 0–86400 | Leave the access point for this many seconds and listen on `run_channel`, then join again. For a run on another channel: send the listeners away first, then start a `standalone` sender with the same `run_channel`. A board that is away cannot be reached; its counts are there when it returns |
