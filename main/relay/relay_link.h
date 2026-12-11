@@ -38,9 +38,9 @@ void relay_link_feed(int16_t *pcm, size_t frames, uint32_t rate_hz,
 char *relay_link_status_json(void);
 
 /**
- * Main role: write a multi-region image (scratchpad mkslot2.py format: "C5MR",
- * a region table, deflated regions) to the radio module over the link, with
- * its EN and boot strap, then boot it. The link's audio stops meanwhile.
+ * Main role: write a multi-region image (tools/relay-bench/mkslot2.py format:
+ * "C5MR", a region table, deflated regions) to the radio module over the link,
+ * with its EN and boot strap, then boot it. The link's audio stops meanwhile.
  * Blocks for the whole write; `report` gets a line per step.
  */
 esp_err_t relay_link_flash_radio(const uint8_t *img, size_t len, uint32_t baud,
