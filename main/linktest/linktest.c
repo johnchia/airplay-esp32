@@ -154,21 +154,22 @@ static struct {
   uint8_t rate_mbps;
   uint8_t pcm_slots;
   uint8_t pcm_frame_ms;
-  uint16_t pat_bytes;    // frame size for a pattern run, 0 for the PCM size
-  uint8_t pat_period_ms; // and how often one is made
-  int32_t pcm_request;   // seconds asked for since the last apply, -1 for none
-  esp_err_t rate_err;    // what esp_now_set_peer_rate_config answered
-  bool standalone;       // leave the access point for the length of a run
-  uint16_t diag_s;       // print the driver's counts this often in a run
-  bool tx_lock;          // hold the driver's lock across esp_now_send
-  bool tx_raw;           // send through esp_wifi_80211_tx instead
-  volatile bool waiting; // a packet waits for the driver to confirm one
-  uint8_t tx_cap;        // most packets left in the driver at once, 0: any
-  uint8_t give_up_ms;    // a copy or shard this late is skipped
-  uint8_t fec_data;      // erasure code: data shards per frame, 0 for copies
-  uint8_t fec_parity;    // and parity shards
-  uint8_t run_channel;   // channel to use while off the access point, 0: its
-  bool audio;            // relay the USB host's stream as mono PCM frames
+  uint16_t pat_bytes;     // frame size for a pattern run, 0 for the PCM size
+  uint8_t pat_period_ms;  // and how often one is made
+  int32_t pcm_request;    // seconds asked for since the last apply, -1 for none
+  esp_err_t rate_err;     // what esp_now_set_peer_rate_config answered
+  bool standalone;        // leave the access point for the length of a run
+  uint16_t diag_s;        // print the driver's counts this often in a run
+  bool tx_lock;           // hold the driver's lock across esp_now_send
+  bool tx_raw;            // send through esp_wifi_80211_tx instead
+  volatile bool waiting;  // a packet waits for the driver to confirm one
+  uint8_t tx_cap;         // most packets left in the driver at once, 0: any
+  uint8_t give_up_ms;     // a copy or shard this late is skipped
+  uint16_t relay_samples; // pairs in a frame made from the relay link
+  uint8_t fec_data;       // erasure code: data shards per frame, 0 for copies
+  uint8_t fec_parity;     // and parity shards
+  uint8_t run_channel;    // channel to use while off the access point, 0: its
+  bool audio;             // relay the USB host's stream as mono PCM frames
   volatile int64_t audio_last_us; // when the host last sent any
   int64_t away_until_us;          // a listener's leave of absence ends then
 
@@ -234,6 +235,8 @@ static struct {
 } s_rx;
 
 static bool s_ready;
+// Fed by a Relay-EH radio module (linktest_relay_feed) rather than USB.
+static volatile bool s_relay_fed;
 
 static void *alloc_big(size_t size) {
   void *p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -745,7 +748,7 @@ static void go_standalone(bool running) {
   static uint8_t home_channel;
   // A board relaying audio stays away while its host keeps playing.
   int64_t now = esp_timer_get_time();
-  bool relaying = s_tx.audio && s_tx.audio_last_us != 0 &&
+  bool relaying = (s_tx.audio || s_relay_fed) && s_tx.audio_last_us != 0 &&
                   now - s_tx.audio_last_us < AUDIO_IDLE_US;
   bool want =
       ((running || relaying) && s_tx.standalone) || now < s_tx.away_until_us;
@@ -979,6 +982,106 @@ void linktest_usb_feed(const uint8_t *data, size_t len) {
   }
 }
 
+// A Relay-EH radio module's input (CONFIG_RELAY_LINK_RADIO): what the main
+// module sends over the serial link, 16-bit stereo, re-cut into frames of
+// LT_PCM_SAMPLES pairs and sent stereo (LT_FORMAT_PCM2) like the USB host's
+// audio. Called from the link's receive task.
+void linktest_relay_feed(const uint8_t *pairs, size_t frames, uint32_t rate_hz,
+                         uint32_t gain_q15, uint16_t link_stream) {
+  static uint8_t frame[LT_PCM_HEAD + LT_PCM_SAMPLES * 4];
+  static size_t have;
+  static int64_t last_us;
+  static uint16_t stream_id, last_link_stream, last_len;
+  static uint32_t last_rate;
+  if (!s_ready) {
+    return;
+  }
+  // Shorter frames wait less to fill: 512 pairs is 11.6 ms at 44.1 kHz.
+  const uint16_t frame_pairs = s_tx.relay_samples;
+  int64_t now = esp_timer_get_time();
+  bool fresh = now - last_us > AUDIO_GAP_US ||
+               link_stream != last_link_stream || rate_hz != last_rate ||
+               frame_pairs != last_len;
+  last_len = frame_pairs;
+  last_us = now;
+  last_link_stream = link_stream;
+  last_rate = rate_hz;
+  s_relay_fed = true;
+  s_tx.audio_last_us = now;
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  if (fresh || stream_id != s_tx.stream_id) {
+    if (fresh) {
+      new_run();
+    }
+    stream_id = s_tx.stream_id;
+    have = 0;
+  }
+  xSemaphoreGive(s_tx.lock);
+  while (frames > 0) {
+    size_t take = frame_pairs - have;
+    if (take > frames) {
+      take = frames;
+    }
+    memcpy(frame + LT_PCM_HEAD + have * 4, pairs, take * 4);
+    pairs += take * 4;
+    frames -= take;
+    have += take;
+    if (have < frame_pairs) {
+      break;
+    }
+    have = 0;
+    xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+    tx_rec_t *rec = s_tx.pcm_running ? NULL : rec_alloc();
+    if (rec != NULL) {
+      lt_pcm_head_t head = {.rate_hz = rate_hz,
+                            .pos = rec->frame_no * frame_pairs,
+                            .gain_q15 = gain_q15};
+      lt_pcm_head_pack(&head, frame);
+      rec->format = LT_FORMAT_PCM2;
+      rec->len = (uint16_t)(LT_PCM_HEAD + frame_pairs * 4);
+      rec->frame_us = (uint32_t)now;
+      rec->due_us = now;
+      memcpy(rec->data, frame, rec->len);
+      s_tx.n.audio_frames++;
+    } else if (!s_tx.pcm_running) {
+      s_tx.next_frame_no++;
+    }
+    xSemaphoreGive(s_tx.lock);
+  }
+}
+
+// A few of the sender's counts, small enough for the radio module's status
+// frame over the serial link.
+void linktest_sender_summary(cJSON *o) {
+  tx_counts_t n;
+  xSemaphoreTake(s_tx.lock, portMAX_DELAY);
+  n = s_tx.n;
+  uint16_t id = s_tx.stream_id;
+  uint32_t next = s_tx.next_frame_no;
+  xSemaphoreGive(s_tx.lock);
+  uint8_t ch = 0;
+  wifi_second_chan_t sec = WIFI_SECOND_CHAN_NONE;
+  esp_wifi_get_channel(&ch, &sec);
+  cJSON_AddNumberToObject(o, "stream", id);
+  cJSON_AddNumberToObject(o, "channel", ch);
+  cJSON_AddBoolToObject(o, "joined", wifi_is_connected());
+  cJSON_AddNumberToObject(o, "frames_made", n.audio_frames);
+  cJSON_AddNumberToObject(o, "frame_no", next);
+  cJSON_AddNumberToObject(o, "frames_sent", n.frames_sent);
+  cJSON_AddNumberToObject(o, "overflow", n.overflow);
+  cJSON_AddNumberToObject(o, "packets", n.packets_sent);
+  cJSON_AddNumberToObject(o, "confirmed", n.send_cb_ok);
+  cJSON_AddNumberToObject(o, "failed", n.send_cb_fail);
+  cJSON_AddNumberToObject(o, "no_mem", n.send_no_mem);
+  cJSON_AddNumberToObject(o, "held", n.send_held);
+  cJSON_AddNumberToObject(o, "gave_up", n.send_gave_up);
+  cJSON_AddNumberToObject(o, "send_err", n.send_err);
+  cJSON_AddNumberToObject(o, "stalls", n.stalls);
+  cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
+  cJSON_AddNumberToObject(o, "confirm_max_us", n.confirm_max_us);
+  cJSON_AddNumberToObject(o, "inflight_max", n.inflight_max);
+}
+
 // ============================================================================
 // Listener
 // ============================================================================
@@ -993,7 +1096,7 @@ static void on_frame(void *ctx, const lt_header_t *h, const uint8_t *frame,
     }
     return;
   }
-  if (h->format == LT_FORMAT_PCM) {
+  if (h->format == LT_FORMAT_PCM || h->format == LT_FORMAT_PCM2) {
     linktest_player_frame(h, frame, len);
     return;
   }
@@ -1061,7 +1164,8 @@ static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data,
     s_rx.x.have_prev = true;
     s_rx.x.prev_us = now;
     s_rx.x.prev_tx_us = h.tx_us;
-    if (h.format == LT_FORMAT_PCM && h.frame_len > LT_PCM_HEAD) {
+    if ((h.format == LT_FORMAT_PCM || h.format == LT_FORMAT_PCM2) &&
+        h.frame_len > LT_PCM_HEAD) {
       // The radio stamps arrivals with a clock of its own, a steady way off
       // this one: the quickest callback so far stands for the difference.
       linktest_player_packet(&h, now - (lag - s_rx.x.cb_lag_min_us));
@@ -1210,6 +1314,12 @@ esp_err_t linktest_set(const char *key, int value) {
   } else if (strcmp(key, "give_up_ms") == 0) {
     if (value >= 1 && value <= 200) {
       s_tx.give_up_ms = (uint8_t)value;
+    } else {
+      err = ESP_ERR_INVALID_ARG;
+    }
+  } else if (strcmp(key, "relay_samples") == 0) {
+    if (value == 512 || value == 1024 || value == LT_PCM_SAMPLES) {
+      s_tx.relay_samples = (uint16_t)value;
     } else {
       err = ESP_ERR_INVALID_ARG;
     }
@@ -1380,6 +1490,7 @@ static void add_sender(cJSON *root) {
   cJSON_AddNumberToObject(o, "late_max_us", n.late_max_us);
   cJSON_AddNumberToObject(o, "tx_lock", s_tx.tx_lock);
   cJSON_AddNumberToObject(o, "tx_raw", s_tx.tx_raw);
+  cJSON_AddNumberToObject(o, "relay_samples", s_tx.relay_samples);
   cJSON_AddNumberToObject(o, "fec_data", s_tx.fec_data);
   cJSON_AddNumberToObject(o, "fec_parity", s_tx.fec_parity);
   cJSON_AddNumberToObject(o, "run_channel", s_tx.run_channel);
@@ -1412,10 +1523,11 @@ static void add_listener(cJSON *root) {
   snprintf(text, sizeof(text), MACSTR, MAC2STR(x.sender));
   cJSON_AddStringToObject(o, "sender", text);
   cJSON_AddStringToObject(o, "format",
-                          st.format == LT_FORMAT_AC3   ? "ac3"
-                          : st.format == LT_FORMAT_PCM ? "pcm"
-                                                       : "pattern");
-  if (st.format == LT_FORMAT_PCM) {
+                          st.format == LT_FORMAT_AC3    ? "ac3"
+                          : st.format == LT_FORMAT_PCM  ? "pcm"
+                          : st.format == LT_FORMAT_PCM2 ? "pcm2"
+                                                        : "pattern");
+  if (st.format == LT_FORMAT_PCM || st.format == LT_FORMAT_PCM2) {
     linktest_player_status(cJSON_AddObjectToObject(o, "player"));
   }
   cJSON_AddNumberToObject(o, "streams", st.streams);
@@ -1645,6 +1757,7 @@ esp_err_t linktest_init(void) {
   s_tx.pcm_request = -1;
   s_tx.tx_lock = true;
   s_tx.give_up_ms = 20;
+  s_tx.relay_samples = LT_PCM_SAMPLES;
   s_tx.rate_err = apply_rate(s_tx.rate_mbps);
   new_run();
 

@@ -20,6 +20,9 @@
 #include <inttypes.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef CONFIG_RELAY_LINK
+#include "relay_link.h"
+#endif
 #ifdef CONFIG_DAC_TAS58XX
 #include "dac_tas58xx.h"
 #endif
@@ -53,8 +56,8 @@
 //   I2S_DMA_DESC_NUM × I2S_DMA_FRAME_NUM
 // which at OUTPUT_RATE gives the hardware pipeline delay in µs.
 // Keep these in sync with the i2s_chan_config_t initialisation below.
-#define I2S_DMA_DESC_NUM  8
-#define I2S_DMA_FRAME_NUM 256
+#define I2S_DMA_DESC_NUM  CONFIG_I2S_DMA_DESC_NUM
+#define I2S_DMA_FRAME_NUM CONFIG_I2S_DMA_FRAME_NUM
 
 // Sample words on the I2S line. 16-bit words are made in place in the
 // source's buffer; 32-bit ones carry the EQ and the volume to the DAC
@@ -129,7 +132,16 @@ static bool IRAM_ATTR audio_output_on_sent(i2s_chan_handle_t handle,
   return false;
 }
 
+/* Set whenever the counters stop describing the ring: the playback task then
+ * lines them up again (output_cursor_sync). */
+static volatile bool output_cursor_unsynced;
+/* The line-up failed: do not try again on every underrun, only on a restart,
+ * or the output would be nothing but its silence. */
+static bool output_cursor_sync_gave_up;
+
 static void output_cursor_reset(void) {
+  output_cursor_unsynced = true;
+  output_cursor_sync_gave_up = false;
   __atomic_store_n(&output_submitted_frames, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&output_sent_frames, 0, __ATOMIC_RELAXED);
   __atomic_store_n(&output_lost_frames, 0, __ATOMIC_RELAXED);
@@ -150,6 +162,7 @@ static uint32_t output_queued_frames(void) {
      * output time went out as silence. */
     __atomic_store_n(&output_lost_frames, sent - submitted, __ATOMIC_RELAXED);
     output_underruns++;
+    output_cursor_unsynced = !output_cursor_sync_gave_up;
     return 0;
   }
 
@@ -410,6 +423,100 @@ static void feed_led(const void *words, size_t frames) {
 #endif
 }
 
+// The volume the output applies. A Relay-EH radio module plays at full
+// level: the main module's volume comes with the samples (relay_link.h).
+static int32_t output_volume_q15(void) {
+#ifdef CONFIG_RELAY_LINK_RADIO
+  return 32768;
+#else
+  return airplay_get_volume_q15();
+#endif
+}
+
+// What is about to be played, as it is before EQ and volume, also goes to
+// the Relay-EH radio module.
+static void relay_tap(int16_t *pcm, size_t frames) {
+#ifdef CONFIG_RELAY_LINK_MAIN
+  int64_t now = esp_timer_get_time();
+  relay_link_feed(pcm, frames, s_output_rate,
+                  audio_output_get_next_playout_time_ns(now) / 1000,
+                  airplay_get_volume_q15());
+#else
+  (void)pcm;
+  (void)frames;
+#endif
+}
+
+/* Line the cursor up with where the driver really writes.
+ *
+ * i2s_channel_write() fills the buffer that finished playing longest ago, and
+ * a writer that keeps up is handed each buffer as it finishes: that buffer
+ * comes round again a whole ring later, however little has been written. The
+ * submitted/sent counts cannot see that on their own. After a fresh enable
+ * they read almost nothing queued while every sample waits the full ring.
+ *
+ * So feed silence until a write has to wait for a buffer: the write position
+ * is then just past a buffer's start. Coarse pieces find a boundary, most of
+ * a buffer goes in one write, and single frames find the next boundary
+ * exactly. There the position is known: one frame into the buffer that just
+ * finished, DESC_NUM - 1 buffers ahead of the one now playing. Costs up to a
+ * ring of silence. */
+#define SYNC_COARSE 16
+#define SYNC_FINE   32
+
+// Write `frames` of silence; true if the write waited for a buffer.
+static bool sync_write(uint32_t frames, bool *failed) {
+  static const int32_t zero[2 * I2S_DMA_FRAME_NUM];
+  size_t written;
+  uint64_t sent0 = __atomic_load_n(&output_sent_frames, __ATOMIC_RELAXED);
+  int64_t t0 = esp_timer_get_time();
+  if (i2s_channel_write(tx_handle, zero, frames * OUT_FRAME_BYTES, &written,
+                        portMAX_DELAY) != ESP_OK) {
+    *failed = true;
+    return false;
+  }
+  return esp_timer_get_time() - t0 > 300 &&
+         __atomic_load_n(&output_sent_frames, __ATOMIC_RELAXED) != sent0;
+}
+
+static void output_cursor_sync(void) {
+  const uint32_t ring = I2S_DMA_DESC_NUM * I2S_DMA_FRAME_NUM;
+  bool failed = false;
+  output_cursor_unsynced = false;
+  for (int attempt = 0; attempt < 4 && playback_running && !failed; attempt++) {
+    // A boundary, to within a coarse piece. The first pieces may just be
+    // catching up with buffers that were already free.
+    bool hit = false;
+    for (uint32_t i = 0; i < 2 * ring / SYNC_COARSE && !hit && !failed; i++) {
+      hit = sync_write(SYNC_COARSE, &failed);
+    }
+    if (!hit || failed) {
+      continue;
+    }
+    // Now 1..SYNC_COARSE frames into a buffer: go to within SYNC_FINE of its
+    // end without crossing it, then a frame at a time.
+    if (sync_write(I2S_DMA_FRAME_NUM - SYNC_FINE, &failed) || failed) {
+      continue;
+    }
+    for (int i = 0; i < SYNC_FINE && !failed; i++) {
+      if (sync_write(1, &failed)) {
+        uint64_t sent = __atomic_load_n(&output_sent_frames, __ATOMIC_RELAXED);
+        __atomic_store_n(&output_submitted_frames, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&output_lost_frames,
+                         sent + (I2S_DMA_DESC_NUM - 1) * I2S_DMA_FRAME_NUM + 1,
+                         __ATOMIC_RELAXED);
+        return;
+      }
+    }
+  }
+  if (!failed) {
+    // Carry on with the counts as they are, as before this existed; an
+    // underrun or a restart tries again.
+    output_cursor_sync_gave_up = true;
+    ESP_LOGW(TAG, "Output cursor not lined up with the ring");
+  }
+}
+
 static void playback_task(void *arg) {
   int16_t *pcm = malloc((size_t)(FRAME_SAMPLES + 1) * 2 * sizeof(int16_t));
   int16_t *resample_buf = malloc(MAX_RESAMPLE_FRAMES * 2 * sizeof(int16_t));
@@ -439,6 +546,9 @@ static void playback_task(void *arg) {
       resample_reinit_needed = false;
       audio_resample_init((uint32_t)source_rate, s_output_rate, 2);
     }
+    if (output_cursor_unsynced) {
+      output_cursor_sync();
+    }
     if (flush_requested) {
       flush_requested = false;
       audio_resample_reset();
@@ -460,8 +570,9 @@ static void playback_task(void *arg) {
                                               MAX_RESAMPLE_FRAMES);
         play_buf = resample_buf;
       }
+      relay_tap(play_buf, play_samples);
       const void *words =
-          process_pcm(play_buf, play_samples, airplay_get_volume_q15(), &out);
+          process_pcm(play_buf, play_samples, output_volume_q15(), &out);
       feed_led(words, play_samples);
       if (i2s_channel_write(tx_handle, words, play_samples * OUT_FRAME_BYTES,
                             &written, portMAX_DELAY) == ESP_OK) {
@@ -478,8 +589,9 @@ static void playback_task(void *arg) {
       // EQ tails and volume ramps carry on rather than freeze until the next
       // audio arrives.
       memset(pcm, 0, (size_t)FRAME_SAMPLES * 2 * sizeof(int16_t));
+      relay_tap(pcm, FRAME_SAMPLES);
       const void *words =
-          process_pcm(pcm, FRAME_SAMPLES, airplay_get_volume_q15(), &out);
+          process_pcm(pcm, FRAME_SAMPLES, output_volume_q15(), &out);
       feed_led(words, FRAME_SAMPLES);
       if (i2s_channel_write(tx_handle, words,
                             (size_t)FRAME_SAMPLES * OUT_FRAME_BYTES, &written,

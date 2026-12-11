@@ -9,8 +9,9 @@
 #include "linktest_proto.h"
 
 /**
- * The link test's listener as a speaker: plays the mono PCM frames a sender
- * relays (LT_FORMAT_PCM) on both channels of this board's output.
+ * The link test's listener as a speaker: plays the PCM frames a sender
+ * relays, mono (LT_FORMAT_PCM) on both channels of this board's output or
+ * stereo (LT_FORMAT_PCM2) as it comes.
  *
  * The sender's samples are placed on this board's clock by when their
  * packets arrive (linktest_clock.h), and each is played a fixed time after

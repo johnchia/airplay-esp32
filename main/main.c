@@ -33,6 +33,12 @@
 #ifdef CONFIG_LINK_TEST
 #include "linktest.h"
 #endif
+#ifdef CONFIG_RELAY_LINK
+#include "relay_link.h"
+#ifdef CONFIG_RELAY_MIC
+#include "relay_mic.h"
+#endif
+#endif
 
 #ifdef CONFIG_SOFTWARE_EQ
 #include "audio_eq.h"
@@ -474,6 +480,17 @@ void app_main(void) {
   iot_board_init_lvgl_resources();
   log_dram("board+display");
 
+#if defined(CONFIG_RELAY_LINK_RADIO) && !defined(CONFIG_LINK_TEST)
+  // A Relay-EH radio module on the bench: no network, no AirPlay; it plays
+  // what the main module sends over the link. With the link test as well it
+  // boots as usual and sends that audio on by ESP-NOW instead (below).
+  ESP_ERROR_CHECK(ensure_audio_output());
+  audio_output_start();
+  relay_link_start();
+  ESP_LOGI(TAG, "Relay radio module: playing what the link brings");
+  return;
+#endif
+
   // Try ethernet first
   bool eth_available = false;
   err = ethernet_init();
@@ -526,6 +543,9 @@ void app_main(void) {
     }
     log_dram("link test");
   }
+#ifdef CONFIG_RELAY_LINK_RADIO
+  relay_link_start();
+#endif
 #endif
 
   // Start services that work on any interface
@@ -542,6 +562,12 @@ void app_main(void) {
   } else {
     ESP_LOGI(TAG, "Sendspin disabled in settings");
   }
+#endif
+#ifdef CONFIG_RELAY_LINK_MAIN
+  relay_link_start();
+#ifdef CONFIG_RELAY_MIC
+  relay_mic_start();
+#endif
 #endif
   web_server_start(80);
   task_create_spiram(network_monitor_task, "net_mon", 4096, NULL, 5, NULL,

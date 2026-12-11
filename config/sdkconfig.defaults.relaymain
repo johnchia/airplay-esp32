@@ -1,0 +1,18 @@
+# Relay-EH bench test: the main module (ESP32-S3 dev kit). Sends what it
+# plays over the serial link to the radio module.
+CONFIG_RELAY_LINK=y
+CONFIG_RELAY_LINK_MAIN=y
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+# GPIO48 is the radio module's boot strap here, not the dev kit's RGB LED.
+CONFIG_LED_RGB_GPIO=-1
+# Untimed for the 1-hour link run (2026-12-10): the timed setting (lead 50,
+# radio delay 0) put clicks in the audio, cause not yet found.
+CONFIG_RELAY_LINK_LEAD_MS=0
+
+# Bench microphone (ICS-43434) on GPIO 4 SEL, 5 LRCL, 6 DOUT, 7 BCLK
+CONFIG_RELAY_MIC=y
+
+# This S3 drives its own MAX98357A: LRC 9, BCK 10, DOUT 11 (user, 2026-12-10)
+CONFIG_I2S_WS_IO=9
+CONFIG_I2S_BCK_IO=10
+CONFIG_I2S_DO_IO=11

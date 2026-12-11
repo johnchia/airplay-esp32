@@ -227,6 +227,22 @@ menu "Airplay ESP Configuration"
         bool
         default y if SOFTWARE_EQ || SOFTWARE_EQ_AB
 
+    config I2S_DMA_DESC_NUM
+        int "I2S output buffers"
+        depends on AUDIO_OUTPUT_I2S
+        range 3 16
+        default 8
+        help
+            The output ring is this many buffers of I2S_DMA_FRAME_NUM frames.
+            A sample waits the whole ring before it plays, so the ring is a
+            floor under the output latency: 8 x 256 is 46 ms at 44.1 kHz.
+
+    config I2S_DMA_FRAME_NUM
+        int "Frames in each I2S output buffer"
+        depends on AUDIO_OUTPUT_I2S
+        range 64 512
+        default 256
+
     config I2S_32BIT_OUTPUT
         bool "Send 32-bit words over I2S"
         depends on AUDIO_OUTPUT_I2S && !DAC_TAS58XX && !DAC_TAS57XX
@@ -286,6 +302,125 @@ menu "Airplay ESP Configuration"
             ESP32 (no FPU): 12 recommended.
 
     endmenu
+
+    config RELAY_LINK
+        bool "Relay-EH serial link (test firmware)"
+        default n
+        help
+            The UART between Relay-EH's main module and its radio module, for
+            the bench test on dev kits. The main module sends what it plays
+            over the link; the radio module plays what arrives. See
+            main/relay/relay_link.h.
+
+    choice RELAY_LINK_ROLE
+        prompt "This board's end of the link"
+        depends on RELAY_LINK
+        default RELAY_LINK_MAIN
+
+        config RELAY_LINK_MAIN
+            bool "Main module: sends what it plays"
+        config RELAY_LINK_RADIO
+            bool "Radio module: plays what arrives, no network"
+    endchoice
+
+    config RELAY_LINK_UART_NUM
+        int "UART"
+        depends on RELAY_LINK
+        default 0 if RELAY_LINK_RADIO
+        default 1
+
+    config RELAY_LINK_TX_IO
+        int "TX GPIO"
+        depends on RELAY_LINK
+        default 11 if RELAY_LINK_RADIO
+        default 40
+
+    config RELAY_LINK_RX_IO
+        int "RX GPIO"
+        depends on RELAY_LINK
+        default 12 if RELAY_LINK_RADIO
+        default 41
+
+    config RELAY_LINK_RTS_IO
+        int "RTS GPIO (output)"
+        depends on RELAY_LINK
+        default 23 if RELAY_LINK_RADIO
+        default 39
+
+    config RELAY_LINK_CTS_IO
+        int "CTS GPIO (input)"
+        depends on RELAY_LINK
+        default 24 if RELAY_LINK_RADIO
+        default 38
+
+    config RELAY_LINK_BAUD
+        int "Baud rate"
+        depends on RELAY_LINK
+        default 3000000
+
+    config RELAY_LINK_LEAD_MS
+        int "Lead the main module renders with, ms"
+        depends on RELAY_LINK_MAIN
+        range 0 500
+        default 50
+        help
+            The main module renders audio this much ahead of when it is to
+            be heard, and stamps each frame with that time; the radio module
+            plays it then (with RELAY_LINK_PLAY_DELAY_MS at 0). 0 renders as
+            for its own output. It has to cover a frame's assembly (11.6 ms at
+            44.1 kHz), its time on the wire (7 ms at 3 Mbaud) and the radio
+            module's own output queue.
+
+    config RELAY_LINK_PLAY_DELAY_MS
+        int "Radio module: play this long after the main module's time, ms"
+        depends on RELAY_LINK_RADIO
+        range 0 500
+        default 0
+        help
+            0 plays each frame at the time it is stamped with, which is in
+            step with other speakers when the main module renders ahead
+            (RELAY_LINK_LEAD_MS). Above 0, the radio module plays that much
+            later, reads the UART in 1 KB chunks and makes no correction for
+            a frame's time on the wire: the first, simpler timing.
+
+    config RELAY_LINK_EN_IO
+        int "Radio module's EN (reset), driven by the main module"
+        depends on RELAY_LINK_MAIN
+        default 2
+
+    config RELAY_LINK_BOOT_IO
+        int "Radio module's boot strap (its GPIO28), driven by the main module"
+        depends on RELAY_LINK_MAIN
+        default 48
+
+    config RELAY_MIC
+        bool "Bench microphone on the main module (ICS-43434)"
+        depends on RELAY_LINK_MAIN
+        default n
+        help
+            An I2S MEMS microphone on the main module's second I2S port,
+            for measuring the latency and the clicks heard at a speaker
+            against what this board sent. See main/relay/relay_mic.h.
+
+    config RELAY_MIC_SEL_IO
+        int "Microphone SELECT (driven low: left slot)"
+        depends on RELAY_MIC
+        default 4
+
+    config RELAY_MIC_WS_IO
+        int "Microphone LRCL (WS)"
+        depends on RELAY_MIC
+        default 5
+
+    config RELAY_MIC_DIN_IO
+        int "Microphone DOUT (data into the S3)"
+        depends on RELAY_MIC
+        default 6
+
+    config RELAY_MIC_BCK_IO
+        int "Microphone BCLK"
+        depends on RELAY_MIC
+        default 7
 
     config LINK_TEST
         bool "ESP-NOW link test (test firmware)"

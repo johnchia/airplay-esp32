@@ -65,6 +65,12 @@ static struct {
        .rate_hz = 48000,
        .samples = LT_PCM_SAMPLES};
 
+// Samples (pairs, for stereo) in a PCM frame of `frame_len` bytes.
+static uint32_t frame_samples(uint8_t format, size_t frame_len) {
+  uint32_t width = format == LT_FORMAT_PCM2 ? 4 : 2;
+  return (uint32_t)(frame_len - LT_PCM_HEAD) / width;
+}
+
 static int64_t pos_us(uint64_t pos) {
   return (int64_t)(pos * 1000000ULL / s.rate_hz);
 }
@@ -91,7 +97,7 @@ void linktest_player_packet(const lt_header_t *h, int64_t rx_us) {
   }
   // The frame's last sample reached the sender at `frame_us` on its clock,
   // and this packet left it `tx_us - frame_us` later.
-  uint32_t samples = (uint32_t)(h->frame_len - LT_PCM_HEAD) / 2;
+  uint32_t samples = frame_samples(h->format, h->frame_len);
   int64_t x = pos_us(((uint64_t)h->frame_no + 1) * samples);
   int64_t y = rx_us - (int32_t)(h->tx_us - h->frame_us);
   lt_track_add(&s.track, x, y);
@@ -110,11 +116,11 @@ void linktest_player_frame(const lt_header_t *h, const uint8_t *frame,
     return;
   }
   int64_t now = esp_timer_get_time();
-  uint32_t samples = (uint32_t)(len - LT_PCM_HEAD) / 2;
+  bool stereo = h->format == LT_FORMAT_PCM2;
+  uint32_t samples = frame_samples(h->format, len);
   s.rate_hz = head.rate_hz;
   s.samples = samples;
   s.last_frame_us = now;
-  (void)h;
   if (!s.running || s.need_start || !s.track.valid ||
       head.rate_hz != s.engine_rate || samples % BLOCK_SAMPLES != 0) {
     return;
@@ -138,12 +144,13 @@ void linktest_player_frame(const lt_header_t *h, const uint8_t *frame,
 
   const uint8_t *in = frame + LT_PCM_HEAD;
   for (uint32_t done = 0; done < samples; done += BLOCK_SAMPLES) {
-    for (uint32_t i = 0; i < BLOCK_SAMPLES; i++) {
+    for (uint32_t i = 0; i < BLOCK_SAMPLES * 2; i++) {
       int16_t v = (int16_t)(in[0] | (in[1] << 8));
-      in += 2;
       v = (int16_t)(((int32_t)v * (int32_t)head.gain_q15) >> 15);
-      s.block[2 * i] = v;
-      s.block[2 * i + 1] = v;
+      s.block[i] = v;
+      if (stereo || i % 2 == 1) {
+        in += 2; // mono: the same sample on both channels
+      }
     }
     // A block that is already past is refused, and counted by the engine.
     (void)audio_engine_v2_push_pcm(&s.engine, s.epoch, head.pos + done, s.block,

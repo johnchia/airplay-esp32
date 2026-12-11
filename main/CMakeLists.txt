@@ -96,6 +96,20 @@ if(CONFIG_LINK_TEST)
     list(APPEND SRC_FILES "linktest/ac3_frame.c")
 endif()
 
+# Relay-EH serial link (test firmware); plays through the link test's player
+if(CONFIG_RELAY_LINK)
+    list(APPEND SRC_FILES "relay/relay_link.c")
+    if(CONFIG_RELAY_MIC)
+        list(APPEND SRC_FILES "relay/relay_mic.c")
+    endif()
+    if(NOT CONFIG_LINK_TEST)
+        list(APPEND SRC_FILES "linktest/linktest_proto.c")
+        list(APPEND SRC_FILES "linktest/linktest_fec.c")
+        list(APPEND SRC_FILES "linktest/linktest_clock.c")
+        list(APPEND SRC_FILES "linktest/linktest_player.c")
+    endif()
+endif()
+
 # W5500 SPI Ethernet
 if(CONFIG_ETH_W5500_ENABLED)
     list(APPEND SRC_FILES "network/ethernet.c")
@@ -121,6 +135,7 @@ set( INC_DIRS
     "sendspin"
     "usb"
     "linktest"
+    "relay"
 )
 
 set( DEPS

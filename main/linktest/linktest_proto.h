@@ -26,7 +26,7 @@
 #define LT_MAX_PACKET 1426
 #define LT_MAX_FRAG   (LT_MAX_PACKET - LT_HEADER_SIZE)
 /* Room for a stereo 16-bit PCM frame: LT_PCM_SAMPLES pairs plus the head. */
-#define LT_MAX_FRAME  6400
+#define LT_MAX_FRAME 6400
 /* Room for a frame cut into shards, the last one padded. */
 #define LT_MAX_SHARDED (LT_MAX_FRAME + LT_FEC_MAX_DATA)
 #define LT_MAX_FRAGS   5
@@ -35,6 +35,7 @@
 #define LT_FORMAT_AC3     1 /* one AC-3 frame, as the host sent it */
 #define LT_FORMAT_PATTERN 2 /* lt_pattern_fill(), standing in for PCM */
 #define LT_FORMAT_PCM     3 /* lt_pcm_head_t, then mono 16-bit samples */
+#define LT_FORMAT_PCM2    4 /* lt_pcm_head_t, then stereo 16-bit pairs */
 
 /* A PCM frame: this many bytes of lt_pcm_head_t, then the samples. */
 #define LT_PCM_HEAD 12

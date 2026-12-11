@@ -48,6 +48,12 @@
 #ifdef CONFIG_LINK_TEST
 #include "linktest.h"
 #endif
+#ifdef CONFIG_RELAY_LINK_MAIN
+#include "relay_link.h"
+#ifdef CONFIG_RELAY_MIC
+#include "relay_mic.h"
+#endif
+#endif
 #ifdef CONFIG_DAC_TAS58XX
 #include "dac_tas58xx.h"
 #endif
@@ -723,6 +729,64 @@ static esp_err_t linktest_post_handler(httpd_req_t *req) {
   cJSON_Delete(root);
   linktest_apply();
   return linktest_send_status(req);
+}
+#endif
+
+#ifdef CONFIG_RELAY_LINK_MAIN
+/* Relay-EH serial link: this end's counts and the radio module's latest. */
+static esp_err_t relay_get_handler(httpd_req_t *req) {
+  char *text = relay_link_status_json();
+  if (text == NULL) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "out of memory");
+  }
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, text, HTTPD_RESP_USE_STRLEN);
+  free(text);
+  return ESP_OK;
+}
+
+/* POST a multi-region radio-module image (mkslot2.py) as the body, optional
+ * ?baud=N (2000000 if not given): the main module writes it over the link
+ * and answers with what happened, step by step. */
+static esp_err_t relay_flash_post_handler(httpd_req_t *req) {
+  if (req->content_len < 32 || req->content_len > 4 * 1024 * 1024) {
+    return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "bad length");
+  }
+  uint32_t baud = 2000000;
+  char q[48];
+  char v[16];
+  if (httpd_req_get_url_query_str(req, q, sizeof(q)) == ESP_OK &&
+      httpd_query_key_value(q, "baud", v, sizeof(v)) == ESP_OK) {
+    baud = (uint32_t)strtoul(v, NULL, 10);
+  }
+  uint8_t *img = heap_caps_malloc(req->content_len, MALLOC_CAP_SPIRAM);
+  if (img == NULL) {
+    return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                               "out of memory");
+  }
+  size_t got = 0;
+  while (got < req->content_len) {
+    int r = httpd_req_recv(req, (char *)img + got, req->content_len - got);
+    if (r == HTTPD_SOCK_ERR_TIMEOUT) {
+      continue;
+    }
+    if (r <= 0) {
+      free(img);
+      return ESP_FAIL;
+    }
+    got += (size_t)r;
+  }
+  char report[1024];
+  esp_err_t err =
+      relay_link_flash_radio(img, got, baud, report, sizeof(report));
+  free(img);
+  httpd_resp_set_type(req, "text/plain");
+  if (err != ESP_OK) {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  httpd_resp_send(req, report, HTTPD_RESP_USE_STRLEN);
+  return ESP_OK;
 }
 #endif
 
@@ -3412,6 +3476,13 @@ esp_err_t web_server_start(uint16_t port) {
 #ifdef CONFIG_LINK_TEST
   config.max_uri_handlers += 2; // link test get/post
 #endif
+#ifdef CONFIG_RELAY_LINK_MAIN
+  config.max_uri_handlers += 2; // relay link status, radio flash
+#ifdef CONFIG_RELAY_MIC
+  config.max_uri_handlers += 7; // microphone events, latency, wav, settings,
+                                // tone minutes, event snapshots
+#endif
+#endif
   config.max_resp_headers = 8;
 #ifdef CONFIG_SENDSPIN_OPUS
   /* libopus keeps its CELT scratch on the stack: measured peak is 11.7 KB at
@@ -3721,6 +3792,28 @@ esp_err_t web_server_start(uint16_t port) {
                                    .method = HTTP_POST,
                                    .handler = linktest_post_handler};
   register_uri(&linktest_post_uri);
+#endif
+
+#ifdef CONFIG_RELAY_LINK_MAIN
+  httpd_uri_t relay_get_uri = {
+      .uri = "/api/relay", .method = HTTP_GET, .handler = relay_get_handler};
+  register_uri(&relay_get_uri);
+  httpd_uri_t relay_flash_uri = {.uri = "/api/relay/flash",
+                                 .method = HTTP_POST,
+                                 .handler = relay_flash_post_handler};
+  register_uri(&relay_flash_uri);
+#ifdef CONFIG_RELAY_MIC
+  static const char *const mic_uris[] = {
+      "/api/relay/mic/events", "/api/relay/mic/lat",     "/api/relay/mic/wav",
+      "/api/relay/mic/set",    "/api/relay/mic/minutes", "/api/relay/mic/snap",
+      "/api/relay/mic/blip"};
+  for (size_t i = 0; i < sizeof(mic_uris) / sizeof(mic_uris[0]); i++) {
+    httpd_uri_t mic_uri = {.uri = mic_uris[i],
+                           .method = HTTP_GET,
+                           .handler = relay_mic_http_handler};
+    register_uri(&mic_uri);
+  }
+#endif
 #endif
 
 #ifdef CONFIG_DAC_TAS57XX

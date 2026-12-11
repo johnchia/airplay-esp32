@@ -26,6 +26,18 @@ esp_err_t linktest_init(void);
  */
 void linktest_usb_feed(const uint8_t *data, size_t len);
 
+/**
+ * A Relay-EH radio module's audio from the serial link: `frames` 16-bit
+ * stereo pairs, sent on as stereo PCM frames. A new `link_stream` or rate
+ * starts a new stream for the listeners.
+ */
+void linktest_relay_feed(const uint8_t *pairs, size_t frames, uint32_t rate_hz,
+                         uint32_t gain_q15, uint16_t link_stream);
+
+struct cJSON;
+/** The sender's main counts, added to `o`. */
+void linktest_sender_summary(struct cJSON *o);
+
 /** Everything the test has counted, as JSON. The caller frees it. */
 char *linktest_status_json(void);
 
@@ -53,9 +65,9 @@ char *linktest_status_json(void);
  *                       and send it once, spacing_ms between shards; 0 sends
  *                       copies as before
  *   fec_parity    0-8   parity shards added; any fec_data of the lot rebuild
- *   run_channel   0, 1-13, 36-177  channel to use while off the access point; 0 its own
- *   away_s        leave the access point for this long, to listen elsewhere
- *   country       0-2   regulatory domain: 0 world default, 1 CA, 2 US
+ *   run_channel   0, 1-13, 36-177  channel to use while off the access point; 0
+ * its own away_s        leave the access point for this long, to listen
+ * elsewhere country       0-2   regulatory domain: 0 world default, 1 CA, 2 US
  *   tx_power      8-84  most the radio may transmit, in quarter dBm
  *   audio         0/1   relay the USB host's audio as mono PCM frames, for
  *                       the listeners to play (linktest_player.h)

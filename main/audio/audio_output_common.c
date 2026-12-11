@@ -22,10 +22,18 @@
 
 #include "audio_receiver.h"
 #include "led.h"
+#include "sdkconfig.h"
 
 // ~5 ms of scheduling + write delay between this call and the samples
 // reaching the backend.  Mirrors PIPELINE_LATENCY_US in audio_timing.c.
 #define OUTPUT_PIPELINE_LATENCY_US 5000
+// A Relay-EH main module renders ahead by the link's lead: its radio module
+// plays each sample that much after this board's own output would have.
+#ifdef CONFIG_RELAY_LINK_MAIN
+#define RELAY_LEAD_US ((int64_t)CONFIG_RELAY_LINK_LEAD_MS * 1000)
+#else
+#define RELAY_LEAD_US 0
+#endif
 
 // Alternate renderer, or NULL for the AirPlay receiver.  Written by the
 // arbitration path once the previous owner has been stopped and read once per
@@ -62,7 +70,8 @@ int64_t audio_output_get_next_playout_time_ns(int64_t now_us) {
     sampled_us = now_us;
     pipeline_us = audio_output_get_hardware_latency_us();
   }
-  return (sampled_us + (int64_t)pipeline_us + OUTPUT_PIPELINE_LATENCY_US) *
+  return (sampled_us + (int64_t)pipeline_us + OUTPUT_PIPELINE_LATENCY_US +
+          RELAY_LEAD_US) *
          1000LL;
 }
 
