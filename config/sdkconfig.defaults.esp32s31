@@ -1,0 +1,8 @@
+# ESP32-S31 defaults. The board (pins, DAC) is run-time configuration, from
+# config/boards/<id>.json and the Hardware page.
+
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_200M=y
+
+# The software EQ backs the /bq page for a plain I2S DAC.
+CONFIG_SOFTWARE_EQ=y

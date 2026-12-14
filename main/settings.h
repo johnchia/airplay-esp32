@@ -60,6 +60,42 @@ esp_err_t settings_set_bt_volume(uint8_t volume);
  * Call once at session disconnect rather than on every change.
  */
 esp_err_t settings_persist_bt_volume(void);
+
+/**
+ * Whether the Bluetooth A2DP sink was started this boot.
+ *
+ * Fixed at settings_init(): an off setting hands the controller's and
+ * Bluedroid's DRAM back to the heap at boot, which cannot be undone without a
+ * restart. Defaults to off.
+ */
+bool settings_bt_enabled(void);
+
+/**
+ * The Bluetooth setting held in storage, which takes effect on the next boot.
+ * Differs from settings_bt_enabled() only after a change.
+ */
+bool settings_bt_enabled_configured(void);
+
+/**
+ * Save whether to run the Bluetooth A2DP sink. Takes effect on restart.
+ */
+esp_err_t settings_set_bt_enabled(bool enabled);
+
+/** Longest legacy pairing PIN Bluetooth allows (ESP_BT_PIN_CODE_LEN). */
+#define SETTINGS_BT_PIN_MAX_LEN 16
+
+/**
+ * The legacy pairing PIN: the stored one, or CONFIG_BT_PIN_CODE until one is
+ * saved.
+ * @param pin Output buffer, at least SETTINGS_BT_PIN_MAX_LEN + 1 bytes
+ */
+esp_err_t settings_get_bt_pin(char *pin, size_t len);
+
+/**
+ * Save the legacy pairing PIN: 1-16 digits, or ESP_ERR_INVALID_ARG. Does not
+ * touch the running stack; see bt_a2dp_sink_apply_pin().
+ */
+esp_err_t settings_set_bt_pin(const char *pin);
 #endif
 
 /**
@@ -268,6 +304,14 @@ esp_err_t settings_get_output_delay_us(uint16_t us[SETTINGS_DELAY_OUTPUTS]);
 /** Save the per-output delays in microseconds. */
 esp_err_t
 settings_set_output_delay_us(const uint16_t us[SETTINGS_DELAY_OUTPUTS]);
+
+// ---- Output latency trim (audio_latency.h) ----
+
+/** The saved output latency trim in microseconds, 0 if none (cached). */
+int32_t settings_get_output_latency_trim_us(void);
+
+/** Save the output latency trim, clamped to +-50 000 us. */
+esp_err_t settings_set_output_latency_trim_us(int32_t us);
 
 // ---- Per-channel level trim (TAS57xx) ----
 

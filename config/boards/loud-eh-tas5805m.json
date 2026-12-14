@@ -1,0 +1,21 @@
+{
+  "id": "loud-eh-tas5805m",
+  "name": "Loud-EH (TAS5805M)",
+  "chip": "esp32s3",
+  "i2s": {
+    "bck": 14,
+    "ws": 15,
+    "dout": 16
+  },
+  "i2c": {
+    "sda": 8,
+    "scl": 9
+  },
+  "dac": {
+    "type": "tas58xx",
+    "pdn": [
+      17
+    ],
+    "gain_unknown_supply": -16
+  }
+}

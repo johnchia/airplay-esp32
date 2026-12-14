@@ -1,0 +1,15 @@
+{
+  "id": "max98357a",
+  "name": "ESP32-S3 + MAX98357A",
+  "chip": "esp32s3",
+  "i2s": {
+    "bck": 10,
+    "ws": 9,
+    "dout": 11,
+    "bits": 32
+  },
+  "dac": {
+    "type": "none",
+    "mute": 13
+  }
+}

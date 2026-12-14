@@ -27,13 +27,19 @@
 #include "ota.h"
 #include "log_stream.h"
 #include "rtsp_server.h"
+#include "hap.h"
+#include "hap_pairings.h"
 #include "playback_events.h"
 #include "audio_delay.h"
+#include "audio_latency.h"
 #include "audio_output.h"
 #include "esp_app_desc.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#ifdef CONFIG_BT_A2DP_ENABLE
+#include "a2dp_sink.h"
+#endif
 
 #ifdef CONFIG_SENDSPIN_ENABLE
 #include "sendspin.h"
@@ -49,19 +55,29 @@
 #include "dac_tas58xx.h"
 #endif
 
-#ifdef CONFIG_SOFTWARE_EQ
+#ifdef CONFIG_AUDIO_EQ
 #include "audio_eq.h"
 #endif
+
+#include "board_config.h"
 
 #ifdef CONFIG_SOFTWARE_EQ_AB
 #include "eq_ab.h"
 #endif
 
 /* The /bq page and API run on the TAS58xx DSP or, for plain DACs, in
- * software. */
+ * software: built in if the image has either, served if the board has one
+ * (bq_available()). */
 #if defined(CONFIG_DAC_TAS58XX) || defined(CONFIG_SOFTWARE_EQ)
 #define HAS_BQ_API 1
+static bool bq_available(void);
 #endif
+
+/* The DAC the board config names: every DAC driver may be in the image, but
+ * only this one's endpoints are served. */
+static bool board_dac_is(board_dac_type_t type) {
+  return board_config_get()->dac.type == type;
+}
 
 #ifdef CONFIG_HUSB238A
 #include "husb238a.h"
@@ -274,6 +290,7 @@ static const static_file_t STATIC_FILES[] = {
     // The speed test is part of the Network page now; keep old links working.
     {"/speedtest", "/spiffs/www/network.html", "text/html"},
     {"/logs", "/spiffs/www/logs.html", "text/html"},
+    {"/hardware", "/spiffs/www/hardware.html", "text/html"},
     {"/app.css", "/spiffs/www/app.css", "text/css; charset=utf-8"},
     {"/shell.js", "/spiffs/www/shell.js", "text/javascript; charset=utf-8"},
 };
@@ -728,6 +745,88 @@ static esp_err_t channel_mode_post_handler(httpd_req_t *req) {
   return ESP_OK;
 }
 
+/* The output latency the playout schedule compensates for, part by part, and
+ * the user's trim on top of it (audio_latency.h). */
+static void add_latency_json(cJSON *json) {
+  audio_latency_t latency;
+  audio_output_get_latency(&latency);
+  const uint32_t dma_us = audio_output_get_hardware_latency_us();
+  cJSON_AddNumberToObject(json, "trim_us", latency.trim_us);
+  cJSON_AddNumberToObject(json, "min", -AUDIO_LATENCY_TRIM_MAX_US);
+  cJSON_AddNumberToObject(json, "max", AUDIO_LATENCY_TRIM_MAX_US);
+  cJSON_AddNumberToObject(json, "rate", audio_output_get_rate());
+  cJSON_AddNumberToObject(json, "dma_us", dma_us);
+  cJSON_AddNumberToObject(json, "fifo_us", latency.fifo_us);
+  cJSON_AddNumberToObject(json, "resampler_us", latency.resampler_us);
+  cJSON_AddNumberToObject(json, "output_delay_us", latency.channel_us);
+  cJSON_AddNumberToObject(json, "dac_us", latency.dac_us);
+  cJSON_AddStringToObject(json, "dac_source",
+                          dac_delay_source_name(latency.dac_source));
+  cJSON_AddStringToObject(json, "dac_preset", dac_output_delay_preset_name());
+  cJSON_AddNumberToObject(json, "total_us",
+                          (double)((int64_t)dma_us + latency.post_ring_us));
+}
+
+static esp_err_t latency_get_handler(httpd_req_t *req) {
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddBoolToObject(json, "success", true);
+  add_latency_json(json);
+  char *json_str = cJSON_PrintUnformatted(json);
+  cJSON_Delete(json);
+  if (!json_str) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+  free(json_str);
+  return ESP_OK;
+}
+
+/* {"trim_us": n}: applied at once (the scheduler eases playout onto it, so
+ * nothing jumps) and saved. */
+static esp_err_t latency_post_handler(httpd_req_t *req) {
+  char *content = recv_body(req, 128);
+  if (!content) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  cJSON *json = cJSON_Parse(content);
+  free(content);
+  if (!json) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+    return ESP_FAIL;
+  }
+  const cJSON *trim = cJSON_GetObjectItem(json, "trim_us");
+  cJSON *response = cJSON_CreateObject();
+  if (json_int_in_range(trim, -AUDIO_LATENCY_TRIM_MAX_US,
+                        AUDIO_LATENCY_TRIM_MAX_US)) {
+    const int32_t applied = audio_latency_set_trim_us(trim->valueint);
+    const esp_err_t err = settings_set_output_latency_trim_us(applied);
+    cJSON_AddBoolToObject(response, "success", err == ESP_OK);
+    if (err != ESP_OK) {
+      cJSON_AddStringToObject(response, "error",
+                              "Applied, but could not be saved");
+    }
+    add_latency_json(response);
+  } else {
+    cJSON_AddBoolToObject(response, "success", false);
+    cJSON_AddStringToObject(response, "error",
+                            "Expected {\"trim_us\": -50000..50000}");
+  }
+  cJSON_Delete(json);
+  char *json_str = cJSON_PrintUnformatted(response);
+  cJSON_Delete(response);
+  if (!json_str) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+  free(json_str);
+  return ESP_OK;
+}
+
 /* AirPlay dB scale, matching playback_control's clamp. */
 #define VOLUME_UI_MIN_DB (-30.0f)
 #define VOLUME_UI_MAX_DB 0.0f
@@ -861,6 +960,8 @@ static void ch_trim_add_state(cJSON *json) {
   }
   cJSON_AddNumberToObject(json, "min", DAC_CH_TRIM_MIN_DB);
   cJSON_AddNumberToObject(json, "max", DAC_CH_TRIM_MAX_DB);
+  /* A bridged amp plays both channels as one; the trims are kept but unused. */
+  cJSON_AddBoolToObject(json, "bridged", dac_tas57xx_is_bridged());
 }
 
 static esp_err_t ch_trim_get_handler(httpd_req_t *req) {
@@ -1126,7 +1227,7 @@ static esp_err_t digital_gain_post_handler(httpd_req_t *req) {
     settings_set_analog_auto(on);
     return send_digital_gain(req);
   }
-  if (cJSON_IsNumber(analog)) {
+  if (analog != NULL && cJSON_IsNumber(analog)) {
     const double analog_db = analog->valuedouble;
     cJSON_Delete(json);
     if (analog_db > 0.0 || analog_db < TAS58XX_ANALOG_GAIN_MIN_DB) {
@@ -1315,6 +1416,47 @@ static esp_err_t airplay_mode_post_handler(httpd_req_t *req) {
   return ESP_OK;
 }
 
+/* HomeKit (Home app) pairing state. GET reports it; POST /reset forgets every
+ * controller, after which the speaker can be added to a home afresh. The Home
+ * app keeps its own record, so remove the speaker there too. */
+static void homekit_add_state(cJSON *json) {
+  cJSON_AddNumberToObject(json, "controllers", (double)hap_pairings_count());
+  cJSON_AddNumberToObject(json, "admins", (double)hap_pairings_admin_count());
+  cJSON_AddBoolToObject(json, "access_control", hap_homekit_access_control());
+  cJSON_AddNumberToObject(json, "access_control_level", hap_homekit_acl());
+  cJSON_AddStringToObject(json, "pairing_id", hap_get_device_id());
+  cJSON_AddStringToObject(json, "pi", hap_get_pi());
+}
+
+static esp_err_t homekit_send(httpd_req_t *req, cJSON *json) {
+  char *json_str = cJSON_PrintUnformatted(json);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+  free(json_str);
+  cJSON_Delete(json);
+  return ESP_OK;
+}
+
+static esp_err_t homekit_get_handler(httpd_req_t *req) {
+  cJSON *json = cJSON_CreateObject();
+  homekit_add_state(json);
+  return homekit_send(req, json);
+}
+
+static esp_err_t homekit_reset_handler(httpd_req_t *req) {
+  const esp_err_t err = hap_pairings_clear();
+  if (err != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                        esp_err_to_name(err));
+    return ESP_FAIL;
+  }
+  ESP_LOGI(TAG, "HomeKit pairings cleared via web interface");
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddBoolToObject(json, "success", true);
+  homekit_add_state(json);
+  return homekit_send(req, json);
+}
+
 static esp_err_t ota_update_handler(httpd_req_t *req) {
   if (req->content_len == 0) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "No firmware uploaded");
@@ -1449,19 +1591,25 @@ static esp_err_t system_info_handler(httpd_req_t *req) {
   const int64_t uptime_s = esp_timer_get_time() / 1000000;
   cJSON_AddNumberToObject(info, "uptime_s", (double)uptime_s);
 #ifdef HAS_BQ_API
-  cJSON_AddBoolToObject(info, "eq_supported", true);
+  cJSON_AddBoolToObject(info, "eq_supported", bq_available());
 #else
   cJSON_AddBoolToObject(info, "eq_supported", false);
 #endif
 #ifdef DAC_HAS_SUB_OFFSET
-  cJSON_AddBoolToObject(info, "sub_supported", dac_has_sub());
+  cJSON_AddBoolToObject(info, "sub_supported",
+                        board_dac_is(BOARD_DAC_TAS57XX) && dac_has_sub());
 #else
   cJSON_AddBoolToObject(info, "sub_supported", false);
 #endif
 #ifdef CONFIG_DAC_TAS58XX
-  cJSON_AddBoolToObject(info, "dual_supported", true);
-  /* As a USB-PD trigger agreed it or a TAS5825M measures it; 0 if unknown. */
-  cJSON_AddNumberToObject(info, "supply_mv", dac_tas58xx_get_supply_mv());
+  if (board_dac_is(BOARD_DAC_TAS58XX)) {
+    cJSON_AddBoolToObject(info, "dual_supported", true);
+    /* As a USB-PD trigger agreed it or a TAS5825M measures it; 0 if
+     * unknown. */
+    cJSON_AddNumberToObject(info, "supply_mv", dac_tas58xx_get_supply_mv());
+  } else {
+    cJSON_AddBoolToObject(info, "dual_supported", false);
+  }
 #else
   cJSON_AddBoolToObject(info, "dual_supported", false);
 #endif
@@ -1471,11 +1619,35 @@ static esp_err_t system_info_handler(httpd_req_t *req) {
   cJSON_AddBoolToObject(info, "usb_pd_supported", false);
 #endif
 #ifdef CONFIG_DAC_TAS57XX
-  cJSON_AddBoolToObject(info, "hf1_supported", dac_tas57xx_hf1_available());
-  cJSON_AddBoolToObject(info, "hf3_supported", dac_tas57xx_hf3_available());
+  const bool tas57xx = board_dac_is(BOARD_DAC_TAS57XX);
+  /* The /hf page is reachable whenever the part can run a flow, including
+   * while it is switched off, or there would be no way to switch it back on.
+   * A bridged (PBTL) amp can only run the mono HF4, so it needs that base. */
+  /* Any part with a miniDSP gets the page, flow or not: it is where a flow is
+   * switched on, and where a missing base is uploaded. */
+  cJSON_AddBoolToObject(info, "hf_supported",
+                        tas57xx && dac_tas57xx_has_minidsp());
+  cJSON_AddBoolToObject(info, "hf1_supported",
+                        tas57xx && dac_tas57xx_hf1_available());
+  cJSON_AddBoolToObject(info, "hf3_supported",
+                        tas57xx && dac_tas57xx_hf3_available());
+  cJSON_AddBoolToObject(info, "hf4_supported",
+                        tas57xx && dac_tas57xx_hf4_available());
 #else
+  cJSON_AddBoolToObject(info, "hf_supported", false);
   cJSON_AddBoolToObject(info, "hf1_supported", false);
   cJSON_AddBoolToObject(info, "hf3_supported", false);
+  cJSON_AddBoolToObject(info, "hf4_supported", false);
+#endif
+#ifdef CONFIG_BT_A2DP_ENABLE
+  cJSON_AddBoolToObject(info, "bt_supported", true);
+  cJSON_AddBoolToObject(info, "bt_enabled", settings_bt_enabled_configured());
+  cJSON_AddBoolToObject(info, "bt_active", settings_bt_enabled());
+  char bt_pin[SETTINGS_BT_PIN_MAX_LEN + 1];
+  settings_get_bt_pin(bt_pin, sizeof(bt_pin));
+  cJSON_AddStringToObject(info, "bt_pin", bt_pin);
+#else
+  cJSON_AddBoolToObject(info, "bt_supported", false);
 #endif
 #ifdef CONFIG_SENDSPIN_ENABLE
   cJSON_AddBoolToObject(info, "sendspin_supported", true);
@@ -1579,16 +1751,25 @@ static esp_err_t status_handler(httpd_req_t *req) {
   if (settings_airplay_v1_configured() != settings_airplay_v1()) {
     cJSON_AddItemToArray(restart, cJSON_CreateString("AirPlay mode"));
   }
+#ifdef CONFIG_BT_A2DP_ENABLE
+  if (settings_bt_enabled_configured() != settings_bt_enabled()) {
+    cJSON_AddItemToArray(restart, cJSON_CreateString("Bluetooth"));
+  }
+#endif
 #ifdef CONFIG_SENDSPIN_ENABLE
   if (settings_sendspin_enabled_configured() != settings_sendspin_enabled()) {
     cJSON_AddItemToArray(restart, cJSON_CreateString("Sendspin"));
   }
 #endif
+  if (board_config_restart_pending()) {
+    cJSON_AddItemToArray(restart, cJSON_CreateString("Board"));
+  }
 #ifdef CONFIG_DAC_TAS58XX
-  if (dac_tas58xx_get_first_pbtl() != dac_tas58xx_get_active_first_pbtl()) {
+  if (board_dac_is(BOARD_DAC_TAS58XX) &&
+      dac_tas58xx_get_first_pbtl() != dac_tas58xx_get_active_first_pbtl()) {
     cJSON_AddItemToArray(restart, cJSON_CreateString("Amplifier wiring"));
   }
-  if (dac_tas58xx_get_device_count() > 1 &&
+  if (board_dac_is(BOARD_DAC_TAS58XX) && dac_tas58xx_get_device_count() > 1 &&
       dac_tas58xx_get_second_pbtl() != dac_tas58xx_get_active_second_pbtl()) {
     cJSON_AddItemToArray(restart,
                          cJSON_CreateString("Second amplifier wiring"));
@@ -1603,6 +1784,207 @@ static esp_err_t status_handler(httpd_req_t *req) {
   free(json_str);
   cJSON_Delete(json);
   return ESP_OK;
+}
+
+/* ================================================================== */
+/*  Board configuration (Hardware page)                                */
+/* ================================================================== */
+
+/* The board config's JSON is a few KB at most. */
+#define BOARD_POST_MAX 4096
+
+static esp_err_t send_json_response(httpd_req_t *req, cJSON *json) {
+  char *str = cJSON_PrintUnformatted(json);
+  cJSON_Delete(json);
+  if (!str) {
+    httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+    return ESP_FAIL;
+  }
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+  httpd_resp_send(req, str, HTTPD_RESP_USE_STRLEN);
+  free(str);
+  return ESP_OK;
+}
+
+/* Add @p json, a board config document, to @p obj as @p key. */
+static void add_board_json(cJSON *obj, const char *key, char *json) {
+  cJSON *parsed = json ? cJSON_Parse(json) : NULL;
+  free(json);
+  cJSON_AddItemToObject(obj, key, parsed ? parsed : cJSON_CreateObject());
+}
+
+/* What this image can drive, so the page offers only that. */
+static void add_board_drivers(cJSON *json) {
+  cJSON *drivers = cJSON_AddObjectToObject(json, "drivers");
+  cJSON *dacs = cJSON_AddArrayToObject(drivers, "dac");
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("none"));
+#ifdef CONFIG_DAC_TAS57XX
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("tas57xx"));
+#endif
+#ifdef CONFIG_DAC_TAS58XX
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("tas58xx"));
+#endif
+#ifdef CONFIG_DAC_PCM51XX
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("pcm51xx"));
+#endif
+#ifdef CONFIG_DAC_ES8311
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("es8311"));
+#endif
+#ifdef CONFIG_DAC_ES8388
+  cJSON_AddItemToArray(dacs, cJSON_CreateString("es8388"));
+#endif
+  cJSON *displays = cJSON_AddArrayToObject(drivers, "display");
+  cJSON_AddItemToArray(displays, cJSON_CreateString("none"));
+#ifdef CONFIG_DISPLAY_OLED
+  static const char *const oleds[] = {"ssd1306", "sh1106", "ssd1309", "sh1107"};
+  for (size_t i = 0; i < sizeof(oleds) / sizeof(oleds[0]); i++) {
+    cJSON_AddItemToArray(displays, cJSON_CreateString(oleds[i]));
+  }
+#endif
+#ifdef CONFIG_DISPLAY_TFT
+  cJSON_AddItemToArray(displays, cJSON_CreateString("st7789"));
+#endif
+#ifdef CONFIG_ETH_W5500_ENABLED
+  cJSON_AddBoolToObject(drivers, "ethernet", true);
+#else
+  cJSON_AddBoolToObject(drivers, "ethernet", false);
+#endif
+#ifdef CONFIG_HUSB238A
+  cJSON_AddBoolToObject(drivers, "usb_pd", true);
+#else
+  cJSON_AddBoolToObject(drivers, "usb_pd", false);
+#endif
+#ifdef CONFIG_AUDIO_OUTPUT_I2S
+  cJSON_AddBoolToObject(drivers, "spdif", true);
+#else
+  cJSON_AddBoolToObject(drivers, "spdif", false);
+#endif
+}
+
+static esp_err_t board_get_handler(httpd_req_t *req) {
+  const board_config_t *cfg = board_config_get();
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddStringToObject(json, "chip", CONFIG_IDF_TARGET);
+  cJSON_AddStringToObject(json, "preset", board_config_preset_id());
+  cJSON_AddStringToObject(json, "source", board_config_source());
+  cJSON_AddBoolToObject(json, "customised", board_config_is_customised());
+  cJSON_AddStringToObject(json, "default", board_preset_default_id());
+  cJSON_AddBoolToObject(json, "restart", board_config_restart_pending());
+  add_board_json(json, "config", board_config_to_json(cfg, false));
+
+  /* The running config's changes from its preset. */
+  board_config_t base;
+  board_config_t built;
+  char err[96];
+  if (board_config_build(board_config_preset_id(), NULL, &base, &built, err,
+                         sizeof(err))) {
+    add_board_json(json, "overrides", board_config_diff_json(&base, cfg));
+  }
+
+  cJSON *presets = cJSON_AddArrayToObject(json, "presets");
+  for (size_t i = 0; i < board_preset_count(); i++) {
+    cJSON *preset = cJSON_Parse(board_preset_json(i));
+    if (!preset) {
+      continue;
+    }
+    cJSON *entry = cJSON_CreateObject();
+    cJSON_AddStringToObject(entry, "id", board_preset_id(i));
+    const cJSON *name = cJSON_GetObjectItem(preset, "name");
+    cJSON_AddStringToObject(entry, "name",
+                            cJSON_IsString(name) ? name->valuestring
+                                                 : board_preset_id(i));
+    cJSON_AddBoolToObject(entry, "generic",
+                          cJSON_IsTrue(cJSON_GetObjectItem(preset, "generic")));
+    cJSON_AddItemToArray(presets, entry);
+    cJSON_Delete(preset);
+  }
+  add_board_drivers(json);
+  cJSON_AddBoolToObject(json, "success", true);
+  return send_json_response(req, json);
+}
+
+/* GET /api/board/preset?id=<id>: a preset's full config, for the page to
+ * start an edit from. */
+static esp_err_t board_preset_get_handler(httpd_req_t *req) {
+  char query[64];
+  char id[BOARD_ID_MAX];
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+      httpd_query_key_value(query, "id", id, sizeof(id)) != ESP_OK) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing id");
+    return ESP_FAIL;
+  }
+  board_config_t base;
+  board_config_t cfg;
+  char err[96];
+  if (!board_config_build(id, NULL, &base, &cfg, err, sizeof(err))) {
+    httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, err);
+    return ESP_FAIL;
+  }
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddStringToObject(json, "preset", id);
+  add_board_json(json, "config", board_config_to_json(&cfg, false));
+  cJSON_AddBoolToObject(json, "success", true);
+  return send_json_response(req, json);
+}
+
+/* POST /api/board {"preset": id, "config": {...}, "check": bool}
+ * "config" is applied on top of the preset (the full config, or just the
+ * changes: only what differs from the preset is stored). With "check" the
+ * result is validated and reported, not stored. Takes effect on restart. */
+static esp_err_t board_post_handler(httpd_req_t *req) {
+  char *body = recv_body(req, BOARD_POST_MAX);
+  if (!body) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body too large or empty");
+    return ESP_FAIL;
+  }
+  cJSON *in = cJSON_Parse(body);
+  free(body);
+  if (!in) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+    return ESP_FAIL;
+  }
+  const cJSON *preset = cJSON_GetObjectItem(in, "preset");
+  const char *id =
+      cJSON_IsString(preset) ? preset->valuestring : board_config_preset_id();
+  const cJSON *config = cJSON_GetObjectItem(in, "config");
+  char *overrides =
+      cJSON_IsObject(config) ? cJSON_PrintUnformatted(config) : NULL;
+  const bool check_only = cJSON_IsTrue(cJSON_GetObjectItem(in, "check"));
+
+  char err[128] = "";
+  board_config_t base;
+  board_config_t cfg;
+  bool ok = board_config_build(id, overrides, &base, &cfg, err, sizeof(err));
+  if (ok && !check_only) {
+    ok = board_config_save(id, overrides, err, sizeof(err));
+  }
+  free(overrides);
+  cJSON_Delete(in);
+
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddBoolToObject(json, "success", ok);
+  if (ok) {
+    add_board_json(json, "config", board_config_to_json(&cfg, false));
+    cJSON_AddBoolToObject(json, "restart", !check_only);
+  } else {
+    cJSON_AddStringToObject(json, "error", err);
+    httpd_resp_set_status(req, "400 Bad Request");
+  }
+  return send_json_response(req, json);
+}
+
+/* POST /api/board/reset: forget the stored board; the next boot runs this
+ * image's default. */
+static esp_err_t board_reset_handler(httpd_req_t *req) {
+  cJSON *json = cJSON_CreateObject();
+  const bool ok = board_config_reset();
+  cJSON_AddBoolToObject(json, "success", ok);
+  cJSON_AddBoolToObject(json, "restart", ok);
+  if (!ok) {
+    httpd_resp_set_status(req, "500 Internal Server Error");
+  }
+  return send_json_response(req, json);
 }
 
 static esp_err_t system_restart_handler(httpd_req_t *req) {
@@ -1621,6 +2003,83 @@ static esp_err_t system_restart_handler(httpd_req_t *req) {
 
   return ESP_OK;
 }
+
+#ifdef CONFIG_BT_A2DP_ENABLE
+static esp_err_t bt_mode_get_handler(httpd_req_t *req) {
+  cJSON *json = cJSON_CreateObject();
+  cJSON_AddBoolToObject(json, "enabled", settings_bt_enabled_configured());
+  cJSON_AddBoolToObject(json, "restart_required",
+                        settings_bt_enabled_configured() !=
+                            settings_bt_enabled());
+  char pin[SETTINGS_BT_PIN_MAX_LEN + 1];
+  settings_get_bt_pin(pin, sizeof(pin));
+  cJSON_AddStringToObject(json, "pin", pin);
+  cJSON_AddBoolToObject(json, "success", true);
+  char *json_str = cJSON_Print(json);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+  free(json_str);
+  cJSON_Delete(json);
+  return ESP_OK;
+}
+
+static esp_err_t bt_mode_post_handler(httpd_req_t *req) {
+  char *content = recv_body(req, 128);
+  if (!content) {
+    httpd_resp_send_500(req);
+    return ESP_FAIL;
+  }
+
+  cJSON *json = cJSON_Parse(content);
+  free(content);
+  if (!json) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+    return ESP_FAIL;
+  }
+
+  // Either field or both: {"enabled": bool}, {"pin": "digits"}.
+  cJSON *response = cJSON_CreateObject();
+  cJSON *val = cJSON_GetObjectItem(json, "enabled");
+  cJSON *pin = cJSON_GetObjectItem(json, "pin");
+  const char *error = NULL;
+  if ((!val && !pin) || (val && !cJSON_IsBool(val)) ||
+      (pin && !cJSON_IsString(pin))) {
+    error = "Expected {\"enabled\": bool} and/or {\"pin\": string}";
+  } else if (pin) {
+    esp_err_t err = settings_set_bt_pin(pin->valuestring);
+    if (err == ESP_ERR_INVALID_ARG) {
+      error = "The PIN must be 1 to 16 digits";
+    } else if (err != ESP_OK) {
+      error = esp_err_to_name(err);
+    } else {
+      // Live for the next device that pairs; no restart needed.
+      bt_a2dp_sink_apply_pin();
+    }
+  }
+  if (!error && val) {
+    esp_err_t err = settings_set_bt_enabled(cJSON_IsTrue(val));
+    if (err != ESP_OK) {
+      error = esp_err_to_name(err);
+    }
+  }
+  cJSON_AddBoolToObject(response, "success", error == NULL);
+  if (error) {
+    cJSON_AddStringToObject(response, "error", error);
+  } else {
+    cJSON_AddBoolToObject(response, "restart_required",
+                          settings_bt_enabled_configured() !=
+                              settings_bt_enabled());
+  }
+
+  char *json_str = cJSON_Print(response);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, json_str, HTTPD_RESP_USE_STRLEN);
+  free(json_str);
+  cJSON_Delete(json);
+  cJSON_Delete(response);
+  return ESP_OK;
+}
+#endif
 
 #ifdef CONFIG_SENDSPIN_ENABLE
 static esp_err_t sendspin_mode_get_handler(httpd_req_t *req) {
@@ -1784,6 +2243,26 @@ static bool is_path_allowed(const char *path) {
   return false;
 }
 
+/* httpd_query_key_value() hands back the value as sent, so a browser's
+ * encodeURIComponent() leaves "%2Fspiffs%2F..." where curl sends "/spiffs/".
+ * Decoded in place, before the prefix and ".." checks see it. Only %XX: a
+ * '+' is a space in a form body, not in a path, and a file may be named
+ * with one. */
+static void url_decode(char *s) {
+  char *out = s;
+  for (const char *in = s; *in != '\0'; in++) {
+    if (in[0] == '%' && isxdigit((unsigned char)in[1]) &&
+        isxdigit((unsigned char)in[2])) {
+      char hex[3] = {in[1], in[2], '\0'};
+      *out++ = (char)strtol(hex, NULL, 16);
+      in += 2;
+    } else {
+      *out++ = *in;
+    }
+  }
+  *out = '\0';
+}
+
 static esp_err_t fs_upload_handler(httpd_req_t *req) {
   // Get target path from query string
   char query[128] = {0};
@@ -1795,6 +2274,7 @@ static esp_err_t fs_upload_handler(httpd_req_t *req) {
                         "Missing 'path' query parameter");
     return ESP_FAIL;
   }
+  url_decode(path);
 
   if (!is_path_allowed(path)) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Path not allowed");
@@ -1860,6 +2340,7 @@ static esp_err_t fs_delete_handler(httpd_req_t *req) {
                         "Missing 'path' query parameter");
     return ESP_FAIL;
   }
+  url_decode(path);
 
   if (!is_path_allowed(path)) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Path not allowed");
@@ -1894,6 +2375,7 @@ static esp_err_t fs_download_handler(httpd_req_t *req) {
                         "Missing 'path' query parameter");
     return ESP_FAIL;
   }
+  url_decode(path);
 
   if (!is_path_allowed(path)) {
     httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Path not allowed");
@@ -2486,14 +2968,96 @@ static esp_err_t hf3_revert_handler(httpd_req_t *req) {
   return hf1_send_result(req, dac_tas57xx_hf3_revert());
 }
 
+/* ---- HybridFlow 4 (mono) tuning ---------------------------------------- */
+
+static cJSON *hf4_config_to_json(const tas57xx_hf4_config_t *cfg) {
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddBoolToObject(root, "available", dac_tas57xx_hf4_available());
+  cJSON_AddNumberToObject(root, "sample_rate", (double)cfg->sample_rate_hz);
+  cJSON *pre = cJSON_AddArrayToObject(root, "pre");
+  for (int i = 0; i < TAS57XX_HF4_PRE_BANDS; i++) {
+    cJSON_AddItemToArray(pre, hf1_bq_to_json(&cfg->pre[i]));
+  }
+  cJSON *post = cJSON_AddArrayToObject(root, "post");
+  for (int i = 0; i < TAS57XX_HF4_POST_BANDS; i++) {
+    cJSON_AddItemToArray(post, hf1_bq_to_json(&cfg->post[i]));
+  }
+  return root;
+}
+
+static void hf4_config_from_json(const cJSON *root, tas57xx_hf4_config_t *cfg) {
+  const cJSON *pre = cJSON_GetObjectItem(root, "pre");
+  if (cJSON_IsArray(pre)) {
+    int n = cJSON_GetArraySize(pre);
+    for (int i = 0; i < n && i < TAS57XX_HF4_PRE_BANDS; i++) {
+      hf1_bq_from_json(cJSON_GetArrayItem(pre, i), &cfg->pre[i]);
+    }
+  }
+  const cJSON *post = cJSON_GetObjectItem(root, "post");
+  if (cJSON_IsArray(post)) {
+    int n = cJSON_GetArraySize(post);
+    for (int i = 0; i < n && i < TAS57XX_HF4_POST_BANDS; i++) {
+      hf1_bq_from_json(cJSON_GetArrayItem(post, i), &cfg->post[i]);
+    }
+  }
+}
+
+static esp_err_t hf4_get_handler(httpd_req_t *req) {
+  tas57xx_hf4_config_t cfg;
+  if (dac_tas57xx_hf4_get(&cfg) != ESP_OK) {
+    return hf1_send_result(req, ESP_ERR_INVALID_STATE);
+  }
+  cJSON *root = hf4_config_to_json(&cfg);
+  char *s = cJSON_PrintUnformatted(root);
+  httpd_resp_set_type(req, "application/json");
+  httpd_resp_send(req, s, HTTPD_RESP_USE_STRLEN);
+  free(s);
+  cJSON_Delete(root);
+  return ESP_OK;
+}
+
+static esp_err_t hf4_post_handler(httpd_req_t *req) {
+  char *content = recv_body(req, 4096);
+  if (!content) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Body required (max 4KB)");
+    return ESP_FAIL;
+  }
+  cJSON *root = cJSON_Parse(content);
+  free(content);
+  if (!root) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid JSON");
+    return ESP_FAIL;
+  }
+
+  tas57xx_hf4_config_t cfg;
+  esp_err_t err = dac_tas57xx_hf4_get(&cfg);
+  if (err == ESP_OK) {
+    hf4_config_from_json(root, &cfg);
+    err = dac_tas57xx_hf4_set(&cfg);
+  }
+  cJSON_Delete(root);
+  return hf1_send_result(req, err);
+}
+
+static esp_err_t hf4_commit_handler(httpd_req_t *req) {
+  return hf1_send_result(req, dac_tas57xx_hf4_commit());
+}
+
+static esp_err_t hf4_revert_handler(httpd_req_t *req) {
+  return hf1_send_result(req, dac_tas57xx_hf4_revert());
+}
+
 /* ---- Flow selection --------------------------------------------------- */
 
 static esp_err_t hf_flow_get_handler(httpd_req_t *req) {
   cJSON *root = cJSON_CreateObject();
   cJSON_AddNumberToObject(root, "active", dac_tas57xx_active_flow());
   cJSON_AddNumberToObject(root, "sample_rate", dac_tas57xx_flow_sample_rate());
+  cJSON_AddBoolToObject(root, "bridged", dac_tas57xx_is_bridged());
   cJSON *avail = cJSON_AddArrayToObject(root, "available");
-  for (int flow = 1; flow <= 3; flow += 2) {
+  static const int flows[] = {1, 3, 4};
+  for (size_t i = 0; i < sizeof(flows) / sizeof(flows[0]); i++) {
+    const int flow = flows[i];
     if (dac_tas57xx_flow_base_available(flow)) {
       cJSON_AddItemToArray(avail, cJSON_CreateNumber(flow));
     }
@@ -2516,10 +3080,11 @@ static esp_err_t hf_flow_post_handler(httpd_req_t *req) {
   cJSON *root = cJSON_Parse(body);
   free(body);
   cJSON *flow = root ? cJSON_GetObjectItem(root, "flow") : NULL;
-  int want = cJSON_IsNumber(flow) ? flow->valueint : -1;
+  int want = (flow != NULL && cJSON_IsNumber(flow)) ? flow->valueint : -1;
   cJSON_Delete(root);
-  if (want != 0 && want != 1 && want != 3) {
-    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Expected flow 0, 1 or 3");
+  if (want != 0 && want != 1 && want != 3 && want != 4) {
+    httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                        "Expected flow 0, 1, 3 or 4");
     return ESP_FAIL;
   }
 
@@ -2543,52 +3108,74 @@ static esp_err_t hf_flow_post_handler(httpd_req_t *req) {
 /* ---------- Parametric biquad chains ---------- */
 
 /* The /bq page drives either the TAS58xx DSP or, on plain DACs, the software
- * EQ. These wrappers are the whole of what the handlers need from either, so
- * the JSON side is shared. */
+ * EQ. eqb_ops_t is the whole of what the handlers need from either, so the
+ * JSON side is shared; the board config picks one at boot. */
+/* Both sides hold the same chains: two channels of TAS58XX_BQ_SLOTS. */
+#define EQB_CHANNELS 2
+#define EQB_SLOTS    TAS58XX_BQ_SLOTS
+
+typedef struct {
+  float gain_min_db, gain_max_db;
+  int mix_count, mix_stereo;
+  int (*devices)(void);
+  const char *(*role)(int dev);
+  bool (*pbtl)(int dev);
+  uint32_t (*rate)(int dev);
+  bool (*get_ganged)(int dev);
+  void (*set_ganged)(int dev, bool ganged);
+  bool (*get_chain)(int dev, int ch, tas58xx_bq_t out[EQB_SLOTS]);
+  esp_err_t (*set_chain)(int dev, int ch, const tas58xx_bq_t in[EQB_SLOTS]);
+  bool (*check)(const tas58xx_bq_t *bq, const char **why);
+  esp_err_t (*commit)(void);
+  esp_err_t (*revert)(void);
+  float (*get_gain)(int dev, int ch);
+  void (*set_gain)(int dev, int ch, float db);
+  bool (*get_mute)(int dev, int ch);
+  void (*set_mute)(int dev, int ch, bool mute);
+  int (*get_mix)(int dev);
+  void (*set_mix)(int dev, int mix);
+  bool (*can_route)(int dev);
+  bool (*preamp_db)(float *db);
+} eqb_ops_t;
+
 #ifdef CONFIG_DAC_TAS58XX
+_Static_assert(TAS58XX_BQ_CHANNELS == EQB_CHANNELS, "two channels a chain");
 
-#define EQB_CHANNELS    TAS58XX_BQ_CHANNELS
-#define EQB_SLOTS       TAS58XX_BQ_SLOTS
-#define EQB_GAIN_MIN_DB TAS58XX_GAIN_MIN_DB
-#define EQB_GAIN_MAX_DB TAS58XX_GAIN_MAX_DB
-#define EQB_MIX_COUNT   TAS58XX_MIX_COUNT
-#define EQB_MIX_STEREO  TAS58XX_MIX_STEREO
-
-static int eqb_devices(void) {
+static int eqb_dsp_devices(void) {
   return dac_tas58xx_get_device_count();
 }
 
 /* Which amplifier a chain belongs to, so the page can label the columns
  * without duplicating the dual-DAC wiring logic. */
-static const char *eqb_role(int dev) {
+static const char *eqb_dsp_role(int dev) {
   if (dev == 0) {
     return dac_tas58xx_get_active_first_pbtl() ? "mono" : "stereo";
   }
   return dac_tas58xx_get_active_second_pbtl() ? "mono" : "stereo";
 }
 
-static bool eqb_pbtl(int dev) {
+static bool eqb_dsp_pbtl(int dev) {
   return dac_tas58xx_is_pbtl(dev);
 }
-static uint32_t eqb_rate(int dev) {
+static uint32_t eqb_dsp_rate(int dev) {
   return dac_tas58xx_bq_device_sample_rate(dev);
 }
-static bool eqb_get_ganged(int dev) {
+static bool eqb_dsp_get_ganged(int dev) {
   return dac_tas58xx_bq_get_ganged(dev);
 }
-static void eqb_set_ganged(int dev, bool ganged) {
+static void eqb_dsp_set_ganged(int dev, bool ganged) {
   dac_tas58xx_bq_set_ganged(dev, ganged);
 }
-static bool eqb_get_chain(int dev, int ch, tas58xx_bq_t out[EQB_SLOTS]) {
+static bool eqb_dsp_get_chain(int dev, int ch, tas58xx_bq_t out[EQB_SLOTS]) {
   return dac_tas58xx_bq_get(dev, ch, out);
 }
-static esp_err_t eqb_set_chain(int dev, int ch,
-                               const tas58xx_bq_t in[EQB_SLOTS]) {
+static esp_err_t eqb_dsp_set_chain(int dev, int ch,
+                                   const tas58xx_bq_t in[EQB_SLOTS]) {
   return dac_tas58xx_bq_set(dev, ch, in);
 }
 /* The chip's coefficient words stop at 16, so a boost steep enough to need
  * more is turned away here, with a reason the page can show. */
-static bool eqb_check(const tas58xx_bq_t *bq, const char **why) {
+static bool eqb_dsp_check(const tas58xx_bq_t *bq, const char **why) {
   if (!tas58xx_bq_validate(bq, why)) {
     return false;
   }
@@ -2598,26 +3185,26 @@ static bool eqb_check(const tas58xx_bq_t *bq, const char **why) {
   }
   return true;
 }
-static esp_err_t eqb_commit(void) {
+static esp_err_t eqb_dsp_commit(void) {
   return dac_tas58xx_bq_commit();
 }
-static esp_err_t eqb_revert(void) {
+static esp_err_t eqb_dsp_revert(void) {
   return dac_tas58xx_bq_revert();
 }
-static float eqb_get_gain(int dev, int ch) {
+static float eqb_dsp_get_gain(int dev, int ch) {
   return dac_tas58xx_get_gain_db(dev, ch);
 }
-static bool eqb_get_mute(int dev, int ch) {
+static bool eqb_dsp_get_mute(int dev, int ch) {
   return dac_tas58xx_get_ch_mute(dev, ch);
 }
-static int eqb_get_mix(int dev) {
+static int eqb_dsp_get_mix(int dev) {
   return (int)dac_tas58xx_get_mix(dev);
 }
-static bool eqb_can_route(int dev) {
+static bool eqb_dsp_can_route(int dev) {
   return dac_tas58xx_can_route(dev);
 }
 
-static void eqb_set_gain(int dev, int ch, float db) {
+static void eqb_dsp_set_gain(int dev, int ch, float db) {
   dac_tas58xx_set_gain_db(dev, ch, db);
   float saved[SETTINGS_AMP_OUTPUTS];
   for (int i = 0; i < SETTINGS_AMP_OUTPUTS; i++) {
@@ -2627,7 +3214,7 @@ static void eqb_set_gain(int dev, int ch, float db) {
   settings_set_amp_gain(saved);
 }
 
-static void eqb_set_mute(int dev, int ch, bool mute) {
+static void eqb_dsp_set_mute(int dev, int ch, bool mute) {
   dac_tas58xx_set_ch_mute(dev, ch, mute);
   uint8_t saved[SETTINGS_AMP_OUTPUTS];
   for (int i = 0; i < SETTINGS_AMP_OUTPUTS; i++) {
@@ -2637,7 +3224,7 @@ static void eqb_set_mute(int dev, int ch, bool mute) {
   settings_set_amp_mute(saved);
 }
 
-static void eqb_set_mix(int dev, int mix) {
+static void eqb_dsp_set_mix(int dev, int mix) {
   dac_tas58xx_set_mix(dev, (tas58xx_mix_t)mix);
   uint8_t saved[SETTINGS_AMPS];
   for (int i = 0; i < SETTINGS_AMPS; i++) {
@@ -2646,111 +3233,203 @@ static void eqb_set_mix(int dev, int mix) {
   settings_set_amp_mix(saved);
 }
 /* The DSP's filters have headroom of their own; nothing is turned down. */
-static bool eqb_preamp_db(float *db) {
+static bool eqb_dsp_preamp_db(float *db) {
   (void)db;
   return false;
 }
 
-#else /* CONFIG_SOFTWARE_EQ */
+static const eqb_ops_t s_eqb_dsp = {
+    .gain_min_db = TAS58XX_GAIN_MIN_DB,
+    .gain_max_db = TAS58XX_GAIN_MAX_DB,
+    .mix_count = TAS58XX_MIX_COUNT,
+    .mix_stereo = TAS58XX_MIX_STEREO,
+    .devices = eqb_dsp_devices,
+    .role = eqb_dsp_role,
+    .pbtl = eqb_dsp_pbtl,
+    .rate = eqb_dsp_rate,
+    .get_ganged = eqb_dsp_get_ganged,
+    .set_ganged = eqb_dsp_set_ganged,
+    .get_chain = eqb_dsp_get_chain,
+    .set_chain = eqb_dsp_set_chain,
+    .check = eqb_dsp_check,
+    .commit = eqb_dsp_commit,
+    .revert = eqb_dsp_revert,
+    .get_gain = eqb_dsp_get_gain,
+    .set_gain = eqb_dsp_set_gain,
+    .get_mute = eqb_dsp_get_mute,
+    .set_mute = eqb_dsp_set_mute,
+    .get_mix = eqb_dsp_get_mix,
+    .set_mix = eqb_dsp_set_mix,
+    .can_route = eqb_dsp_can_route,
+    .preamp_db = eqb_dsp_preamp_db,
+};
+#endif /* CONFIG_DAC_TAS58XX */
 
-#define EQB_CHANNELS    AUDIO_EQ_CHANNELS
-#define EQB_SLOTS       AUDIO_EQ_SLOTS
-#define EQB_GAIN_MIN_DB AUDIO_EQ_TRIM_MIN_DB
-#define EQB_GAIN_MAX_DB AUDIO_EQ_TRIM_MAX_DB
-#define EQB_MIX_COUNT   4
-#define EQB_MIX_STEREO  0
+#ifdef CONFIG_SOFTWARE_EQ
+_Static_assert(AUDIO_EQ_CHANNELS == EQB_CHANNELS, "two channels a chain");
+_Static_assert(AUDIO_EQ_SLOTS == EQB_SLOTS, "the DSP's chain length");
 
 /* The page's input routings, in its order, as output channel modes: the
  * software path already has that mixer, so both controls share it. */
-static const audio_channel_mode_t eqb_mix_modes[EQB_MIX_COUNT] = {
+static const audio_channel_mode_t eqb_sw_mix_modes[4] = {
     AUDIO_CHANNEL_STEREO,
     AUDIO_CHANNEL_MONO,
     AUDIO_CHANNEL_LEFT,
     AUDIO_CHANNEL_RIGHT,
 };
 
-static int eqb_devices(void) {
+static int eqb_sw_devices(void) {
   return 1;
 }
-static const char *eqb_role(int dev) {
+static const char *eqb_sw_role(int dev) {
   (void)dev;
   return "stereo";
 }
-static bool eqb_pbtl(int dev) {
+static bool eqb_sw_pbtl(int dev) {
   (void)dev;
   return false;
 }
-static uint32_t eqb_rate(int dev) {
+static uint32_t eqb_sw_rate(int dev) {
   (void)dev;
   return audio_eq_get_rate();
 }
-static bool eqb_get_ganged(int dev) {
+static bool eqb_sw_get_ganged(int dev) {
   (void)dev;
   return audio_eq_get_ganged();
 }
-static void eqb_set_ganged(int dev, bool ganged) {
+static void eqb_sw_set_ganged(int dev, bool ganged) {
   (void)dev;
   audio_eq_set_ganged(ganged);
 }
-static bool eqb_get_chain(int dev, int ch, tas58xx_bq_t out[EQB_SLOTS]) {
+static bool eqb_sw_get_chain(int dev, int ch, tas58xx_bq_t out[EQB_SLOTS]) {
   (void)dev;
   return audio_eq_get_chain(ch, out);
 }
-static esp_err_t eqb_set_chain(int dev, int ch,
-                               const tas58xx_bq_t in[EQB_SLOTS]) {
+static esp_err_t eqb_sw_set_chain(int dev, int ch,
+                                  const tas58xx_bq_t in[EQB_SLOTS]) {
   (void)dev;
   return audio_eq_set_chain(ch, in);
 }
-static bool eqb_check(const tas58xx_bq_t *bq, const char **why) {
+static bool eqb_sw_check(const tas58xx_bq_t *bq, const char **why) {
   return tas58xx_bq_validate(bq, why);
 }
-static esp_err_t eqb_commit(void) {
+static esp_err_t eqb_sw_commit(void) {
   return audio_eq_commit();
 }
-static esp_err_t eqb_revert(void) {
+static esp_err_t eqb_sw_revert(void) {
   return audio_eq_revert();
 }
-static float eqb_get_gain(int dev, int ch) {
+static float eqb_sw_get_gain(int dev, int ch) {
   (void)dev;
   return audio_eq_get_trim_db(ch);
 }
-static void eqb_set_gain(int dev, int ch, float db) {
+static void eqb_sw_set_gain(int dev, int ch, float db) {
   (void)dev;
   audio_eq_set_trim_db(ch, db);
 }
-static bool eqb_get_mute(int dev, int ch) {
+static bool eqb_sw_get_mute(int dev, int ch) {
   (void)dev;
   return audio_eq_get_mute(ch);
 }
-static void eqb_set_mute(int dev, int ch, bool mute) {
+static void eqb_sw_set_mute(int dev, int ch, bool mute) {
   (void)dev;
   audio_eq_set_mute(ch, mute);
 }
-static int eqb_get_mix(int dev) {
+static int eqb_sw_get_mix(int dev) {
   (void)dev;
   audio_channel_mode_t mode = audio_output_get_channel_mode();
-  for (int m = 0; m < EQB_MIX_COUNT; m++) {
-    if (eqb_mix_modes[m] == mode) {
+  for (int m = 0; m < 4; m++) {
+    if (eqb_sw_mix_modes[m] == mode) {
       return m;
     }
   }
   return 0;
 }
-static void eqb_set_mix(int dev, int mix) {
+static void eqb_sw_set_mix(int dev, int mix) {
   (void)dev;
-  audio_output_set_channel_mode(eqb_mix_modes[mix]);
+  audio_output_set_channel_mode(eqb_sw_mix_modes[mix]);
 }
-static bool eqb_can_route(int dev) {
+static bool eqb_sw_can_route(int dev) {
   (void)dev;
   return true;
 }
 /* What the software EQ takes off ahead of the filters to fit the boosts. */
-static bool eqb_preamp_db(float *db) {
+static bool eqb_sw_preamp_db(float *db) {
   *db = audio_eq_get_preamp_db();
   return true;
 }
 
-#endif /* CONFIG_DAC_TAS58XX */
+static const eqb_ops_t s_eqb_sw = {
+    .gain_min_db = AUDIO_EQ_TRIM_MIN_DB,
+    .gain_max_db = AUDIO_EQ_TRIM_MAX_DB,
+    .mix_count = 4,
+    .mix_stereo = 0,
+    .devices = eqb_sw_devices,
+    .role = eqb_sw_role,
+    .pbtl = eqb_sw_pbtl,
+    .rate = eqb_sw_rate,
+    .get_ganged = eqb_sw_get_ganged,
+    .set_ganged = eqb_sw_set_ganged,
+    .get_chain = eqb_sw_get_chain,
+    .set_chain = eqb_sw_set_chain,
+    .check = eqb_sw_check,
+    .commit = eqb_sw_commit,
+    .revert = eqb_sw_revert,
+    .get_gain = eqb_sw_get_gain,
+    .set_gain = eqb_sw_set_gain,
+    .get_mute = eqb_sw_get_mute,
+    .set_mute = eqb_sw_set_mute,
+    .get_mix = eqb_sw_get_mix,
+    .set_mix = eqb_sw_set_mix,
+    .can_route = eqb_sw_can_route,
+    .preamp_db = eqb_sw_preamp_db,
+};
+#endif /* CONFIG_SOFTWARE_EQ */
+
+/* The board's EQ: the TAS58xx's DSP, the software EQ for a plain DAC, or
+ * none, in which case the /bq endpoints are not served. */
+static const eqb_ops_t *eqb_ops(void) {
+#ifdef CONFIG_DAC_TAS58XX
+  if (board_dac_is(BOARD_DAC_TAS58XX)) {
+    return &s_eqb_dsp;
+  }
+#endif
+#ifdef CONFIG_SOFTWARE_EQ
+  if (audio_eq_role() == AUDIO_EQ_ROLE_SOFTWARE) {
+    return &s_eqb_sw;
+  }
+#endif
+  return NULL;
+}
+
+static bool bq_available(void) {
+  return eqb_ops() != NULL;
+}
+
+/* What the handlers call: only once bq_available() said yes. */
+#define EQB_GAIN_MIN_DB        (eqb_ops()->gain_min_db)
+#define EQB_GAIN_MAX_DB        (eqb_ops()->gain_max_db)
+#define EQB_MIX_COUNT          (eqb_ops()->mix_count)
+#define EQB_MIX_STEREO         (eqb_ops()->mix_stereo)
+#define eqb_devices()          eqb_ops()->devices()
+#define eqb_role(d)            eqb_ops()->role(d)
+#define eqb_pbtl(d)            eqb_ops()->pbtl(d)
+#define eqb_rate(d)            eqb_ops()->rate(d)
+#define eqb_get_ganged(d)      eqb_ops()->get_ganged(d)
+#define eqb_set_ganged(d, g)   eqb_ops()->set_ganged(d, g)
+#define eqb_get_chain(d, c, o) eqb_ops()->get_chain(d, c, o)
+#define eqb_set_chain(d, c, i) eqb_ops()->set_chain(d, c, i)
+#define eqb_check(bq, why)     eqb_ops()->check(bq, why)
+#define eqb_commit()           eqb_ops()->commit()
+#define eqb_revert()           eqb_ops()->revert()
+#define eqb_get_gain(d, c)     eqb_ops()->get_gain(d, c)
+#define eqb_set_gain(d, c, db) eqb_ops()->set_gain(d, c, db)
+#define eqb_get_mute(d, c)     eqb_ops()->get_mute(d, c)
+#define eqb_set_mute(d, c, m)  eqb_ops()->set_mute(d, c, m)
+#define eqb_get_mix(d)         eqb_ops()->get_mix(d)
+#define eqb_set_mix(d, m)      eqb_ops()->set_mix(d, m)
+#define eqb_can_route(d)       eqb_ops()->can_route(d)
+#define eqb_preamp_db(db)      eqb_ops()->preamp_db(db)
 
 /* Enough for 15 filters worth of JSON with room for whitespace. */
 #define BQ_POST_MAX 6144
@@ -2864,7 +3543,7 @@ static esp_err_t bq_get_handler(httpd_req_t *req) {
 #ifdef CONFIG_SOFTWARE_EQ_AB
   /* Present only where the switch works. Not preamp_db, which would tell
    * the page the board has no DSP. */
-  if (eq_ab_available()) {
+  if (audio_eq_role() == AUDIO_EQ_ROLE_AB && eq_ab_available()) {
     cJSON_AddBoolToObject(json, "software_ab", eq_ab_get());
   }
 #endif
@@ -2944,7 +3623,8 @@ static esp_err_t bq_post_handler(httpd_req_t *req) {
    * needs no 'dev' when sent alone. */
   const cJSON *ab = cJSON_GetObjectItem(json, "software_ab");
   if (ab) {
-    if (!cJSON_IsBool(ab) || eq_ab_set(cJSON_IsTrue(ab)) != ESP_OK) {
+    if (!cJSON_IsBool(ab) || audio_eq_role() != AUDIO_EQ_ROLE_AB ||
+        eq_ab_set(cJSON_IsTrue(ab)) != ESP_OK) {
       cJSON_Delete(json);
       httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                           "The software EQ cannot stand in here");
@@ -3283,7 +3963,8 @@ static esp_err_t bq_readback_handler(httpd_req_t *req) {
       for (int i = 0; i < EQB_SLOTS; i++) {
         add_block_hex(expected, rb->expected[i]);
         add_block_hex(actual, rb->actual[i]);
-        if (memcmp(rb->expected[i], rb->actual[i], TAS58XX_BQ_COEFF_BYTES)) {
+        if (memcmp(rb->expected[i], rb->actual[i], TAS58XX_BQ_COEFF_BYTES) !=
+            0) {
           cJSON_AddItemToArray(mismatched, cJSON_CreateNumber(i));
           total++;
         }
@@ -3322,17 +4003,21 @@ esp_err_t web_server_start(uint16_t port) {
 
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = port;
-#ifdef CONFIG_BT_ENABLED
-  config.max_open_sockets = 2;   // BT: tighter socket budget (LWIP 12)
-  config.send_wait_timeout = 10; // BT/WiFi coexistence slows TCP drain
-#else
   config.max_open_sockets = 3; // Limit to save lwIP socket slots for AirPlay
+#ifdef CONFIG_BT_A2DP_ENABLE
+  if (settings_bt_enabled()) {
+    config.max_open_sockets = 2;   // BT: tighter socket budget
+    config.send_wait_timeout = 10; // BT/WiFi coexistence slows TCP drain
+  }
 #endif
   config.lru_purge_enable = true; // Reclaim stale sockets when all are in use
   // Slots are allocated up front and httpd_register_uri_handler failures are
   // unchecked, so an undercount silently drops whatever registers last, which
   // is log_stream's /ws/logs. Keep these in step with the handlers below.
-  config.max_uri_handlers = 44; // 38 here + /ws/logs, plus 5 spare
+  config.max_uri_handlers = 53; // 47 here + /ws/logs, plus 5 spare
+#ifdef CONFIG_BT_A2DP_ENABLE
+  config.max_uri_handlers += 2; // bluetooth mode get/post
+#endif
 #ifdef CONFIG_SENDSPIN_ENABLE
   config.max_uri_handlers += 5; // /sendspin + mode get/post + unpair + reset
   // The Sendspin server holds its WebSocket open for as long as the speaker
@@ -3358,7 +4043,8 @@ esp_err_t web_server_start(uint16_t port) {
   config.max_uri_handlers += 2; // USB-PD supply get/post
 #endif
 #ifdef CONFIG_DAC_TAS57XX
-  config.max_uri_handlers += 11; // tuning page + HF1/HF3 get/post/commit/revert
+  // tuning page, flow get/post, HF1/HF3/HF4 get/post/commit/revert
+  config.max_uri_handlers += 15;
 #endif
   config.max_resp_headers = 8;
 #ifdef CONFIG_SENDSPIN_OPUS
@@ -3444,6 +4130,16 @@ esp_err_t web_server_start(uint16_t port) {
                                        .handler = channel_mode_post_handler};
   register_uri(&channel_mode_post_uri);
 
+  httpd_uri_t latency_get_uri = {.uri = "/api/audio/latency",
+                                 .method = HTTP_GET,
+                                 .handler = latency_get_handler};
+  register_uri(&latency_get_uri);
+
+  httpd_uri_t latency_post_uri = {.uri = "/api/audio/latency",
+                                  .method = HTTP_POST,
+                                  .handler = latency_post_handler};
+  register_uri(&latency_post_uri);
+
   httpd_uri_t volume_get_uri = {.uri = "/api/audio/volume",
                                 .method = HTTP_GET,
                                 .handler = volume_get_handler};
@@ -3455,59 +4151,65 @@ esp_err_t web_server_start(uint16_t port) {
   register_uri(&volume_post_uri);
 
 #ifdef DAC_HAS_SUB_OFFSET
-  httpd_uri_t sub_offset_get_uri = {.uri = "/api/audio/sub",
-                                    .method = HTTP_GET,
-                                    .handler = sub_offset_get_handler};
-  register_uri(&sub_offset_get_uri);
+  if (board_dac_is(BOARD_DAC_TAS57XX)) {
+    httpd_uri_t sub_offset_get_uri = {.uri = "/api/audio/sub",
+                                      .method = HTTP_GET,
+                                      .handler = sub_offset_get_handler};
+    register_uri(&sub_offset_get_uri);
 
-  httpd_uri_t sub_offset_post_uri = {.uri = "/api/audio/sub",
-                                     .method = HTTP_POST,
-                                     .handler = sub_offset_post_handler};
-  register_uri(&sub_offset_post_uri);
+    httpd_uri_t sub_offset_post_uri = {.uri = "/api/audio/sub",
+                                       .method = HTTP_POST,
+                                       .handler = sub_offset_post_handler};
+    register_uri(&sub_offset_post_uri);
+  }
 #endif
 
 #ifdef DAC_HAS_CH_TRIM
-  httpd_uri_t ch_trim_get_uri = {.uri = "/api/audio/channels",
-                                 .method = HTTP_GET,
-                                 .handler = ch_trim_get_handler};
-  register_uri(&ch_trim_get_uri);
+  if (board_dac_is(BOARD_DAC_TAS57XX)) {
+    httpd_uri_t ch_trim_get_uri = {.uri = "/api/audio/channels",
+                                   .method = HTTP_GET,
+                                   .handler = ch_trim_get_handler};
+    register_uri(&ch_trim_get_uri);
 
-  httpd_uri_t ch_trim_post_uri = {.uri = "/api/audio/channels",
-                                  .method = HTTP_POST,
-                                  .handler = ch_trim_post_handler};
-  register_uri(&ch_trim_post_uri);
+    httpd_uri_t ch_trim_post_uri = {.uri = "/api/audio/channels",
+                                    .method = HTTP_POST,
+                                    .handler = ch_trim_post_handler};
+    register_uri(&ch_trim_post_uri);
+  }
 #endif
 
 #ifdef CONFIG_DAC_TAS58XX
-  httpd_uri_t pbtl_get_uri = {.uri = "/api/audio/pbtl",
-                              .method = HTTP_GET,
-                              .handler = pbtl_get_handler};
-  register_uri(&pbtl_get_uri);
+  if (board_dac_is(BOARD_DAC_TAS58XX)) {
+    httpd_uri_t pbtl_get_uri = {.uri = "/api/audio/pbtl",
+                                .method = HTTP_GET,
+                                .handler = pbtl_get_handler};
+    register_uri(&pbtl_get_uri);
 
-  httpd_uri_t pbtl_post_uri = {.uri = "/api/audio/pbtl",
-                               .method = HTTP_POST,
-                               .handler = pbtl_post_handler};
-  register_uri(&pbtl_post_uri);
+    httpd_uri_t pbtl_post_uri = {.uri = "/api/audio/pbtl",
+                                 .method = HTTP_POST,
+                                 .handler = pbtl_post_handler};
+    register_uri(&pbtl_post_uri);
 
-  httpd_uri_t dual_mode_get_uri = {.uri = "/api/audio/dual",
-                                   .method = HTTP_GET,
-                                   .handler = dual_mode_get_handler};
-  register_uri(&dual_mode_get_uri);
+    httpd_uri_t dual_mode_get_uri = {.uri = "/api/audio/dual",
+                                     .method = HTTP_GET,
+                                     .handler = dual_mode_get_handler};
+    register_uri(&dual_mode_get_uri);
 
-  httpd_uri_t dual_mode_post_uri = {.uri = "/api/audio/dual",
-                                    .method = HTTP_POST,
-                                    .handler = dual_mode_post_handler};
-  register_uri(&dual_mode_post_uri);
+    httpd_uri_t dual_mode_post_uri = {.uri = "/api/audio/dual",
+                                      .method = HTTP_POST,
+                                      .handler = dual_mode_post_handler};
+    register_uri(&dual_mode_post_uri);
 
-  httpd_uri_t digital_gain_get_uri = {.uri = "/api/audio/digital-gain",
-                                      .method = HTTP_GET,
-                                      .handler = digital_gain_get_handler};
-  register_uri(&digital_gain_get_uri);
+    httpd_uri_t digital_gain_get_uri = {.uri = "/api/audio/digital-gain",
+                                        .method = HTTP_GET,
+                                        .handler = digital_gain_get_handler};
+    register_uri(&digital_gain_get_uri);
 
-  httpd_uri_t digital_gain_post_uri = {.uri = "/api/audio/digital-gain",
-                                       .method = HTTP_POST,
-                                       .handler = digital_gain_post_handler};
-  register_uri(&digital_gain_post_uri);
+    httpd_uri_t digital_gain_post_uri = {.uri = "/api/audio/digital-gain",
+                                         .method = HTTP_POST,
+                                         .handler = digital_gain_post_handler};
+    register_uri(&digital_gain_post_uri);
+  }
 #endif
 
 #ifdef CONFIG_HUSB238A
@@ -3522,6 +4224,24 @@ esp_err_t web_server_start(uint16_t port) {
   register_uri(&usb_pd_post_uri);
 #endif
 
+  httpd_uri_t board_get_uri = {
+      .uri = "/api/board", .method = HTTP_GET, .handler = board_get_handler};
+  register_uri(&board_get_uri);
+
+  httpd_uri_t board_post_uri = {
+      .uri = "/api/board", .method = HTTP_POST, .handler = board_post_handler};
+  register_uri(&board_post_uri);
+
+  httpd_uri_t board_preset_uri = {.uri = "/api/board/preset",
+                                  .method = HTTP_GET,
+                                  .handler = board_preset_get_handler};
+  register_uri(&board_preset_uri);
+
+  httpd_uri_t board_reset_uri = {.uri = "/api/board/reset",
+                                 .method = HTTP_POST,
+                                 .handler = board_reset_handler};
+  register_uri(&board_reset_uri);
+
   httpd_uri_t airplay_mode_get_uri = {.uri = "/api/airplay/mode",
                                       .method = HTTP_GET,
                                       .handler = airplay_mode_get_handler};
@@ -3531,6 +4251,16 @@ esp_err_t web_server_start(uint16_t port) {
                                        .method = HTTP_POST,
                                        .handler = airplay_mode_post_handler};
   register_uri(&airplay_mode_post_uri);
+
+  httpd_uri_t homekit_get_uri = {.uri = "/api/homekit",
+                                 .method = HTTP_GET,
+                                 .handler = homekit_get_handler};
+  register_uri(&homekit_get_uri);
+
+  httpd_uri_t homekit_reset_uri = {.uri = "/api/homekit/reset",
+                                   .method = HTTP_POST,
+                                   .handler = homekit_reset_handler};
+  register_uri(&homekit_reset_uri);
 
   httpd_uri_t ota_uri = {.uri = "/api/ota/update",
                          .method = HTTP_POST,
@@ -3555,6 +4285,18 @@ esp_err_t web_server_start(uint16_t port) {
                                     .method = HTTP_POST,
                                     .handler = system_restart_handler};
   register_uri(&system_restart_uri);
+
+#ifdef CONFIG_BT_A2DP_ENABLE
+  httpd_uri_t bt_mode_get_uri = {.uri = "/api/bluetooth/mode",
+                                 .method = HTTP_GET,
+                                 .handler = bt_mode_get_handler};
+  register_uri(&bt_mode_get_uri);
+
+  httpd_uri_t bt_mode_post_uri = {.uri = "/api/bluetooth/mode",
+                                  .method = HTTP_POST,
+                                  .handler = bt_mode_post_handler};
+  register_uri(&bt_mode_post_uri);
+#endif
 
 #ifdef CONFIG_SENDSPIN_ENABLE
   httpd_uri_t sendspin_mode_get_uri = {.uri = "/api/sendspin/mode",
@@ -3626,90 +4368,114 @@ esp_err_t web_server_start(uint16_t port) {
   register_uri(&windows_captive);
 
 #ifdef HAS_BQ_API
-  httpd_uri_t bq_page_uri = {
-      .uri = "/bq", .method = HTTP_GET, .handler = bq_page_handler};
-  register_uri(&bq_page_uri);
+  if (bq_available()) {
+    httpd_uri_t bq_page_uri = {
+        .uri = "/bq", .method = HTTP_GET, .handler = bq_page_handler};
+    register_uri(&bq_page_uri);
 
-  httpd_uri_t bq_get_uri = {
-      .uri = "/api/bq", .method = HTTP_GET, .handler = bq_get_handler};
-  register_uri(&bq_get_uri);
+    httpd_uri_t bq_get_uri = {
+        .uri = "/api/bq", .method = HTTP_GET, .handler = bq_get_handler};
+    register_uri(&bq_get_uri);
 
-  httpd_uri_t bq_post_uri = {
-      .uri = "/api/bq", .method = HTTP_POST, .handler = bq_post_handler};
-  register_uri(&bq_post_uri);
+    httpd_uri_t bq_post_uri = {
+        .uri = "/api/bq", .method = HTTP_POST, .handler = bq_post_handler};
+    register_uri(&bq_post_uri);
 
-  httpd_uri_t bq_commit_uri = {.uri = "/api/bq/commit",
-                               .method = HTTP_POST,
-                               .handler = bq_commit_handler};
-  register_uri(&bq_commit_uri);
+    httpd_uri_t bq_commit_uri = {.uri = "/api/bq/commit",
+                                 .method = HTTP_POST,
+                                 .handler = bq_commit_handler};
+    register_uri(&bq_commit_uri);
 
-  httpd_uri_t bq_revert_uri = {.uri = "/api/bq/revert",
-                               .method = HTTP_POST,
-                               .handler = bq_revert_handler};
-  register_uri(&bq_revert_uri);
+    httpd_uri_t bq_revert_uri = {.uri = "/api/bq/revert",
+                                 .method = HTTP_POST,
+                                 .handler = bq_revert_handler};
+    register_uri(&bq_revert_uri);
 
 #ifdef CONFIG_DAC_TAS58XX
-  httpd_uri_t bq_readback_uri = {.uri = "/api/bq/readback",
-                                 .method = HTTP_GET,
-                                 .handler = bq_readback_handler};
-  register_uri(&bq_readback_uri);
-  httpd_uri_t dac_diag_get_uri = {.uri = "/api/dac/diag",
-                                  .method = HTTP_GET,
-                                  .handler = dac_diag_get_handler};
-  register_uri(&dac_diag_get_uri);
+    if (board_dac_is(BOARD_DAC_TAS58XX)) {
+      httpd_uri_t bq_readback_uri = {.uri = "/api/bq/readback",
+                                     .method = HTTP_GET,
+                                     .handler = bq_readback_handler};
+      register_uri(&bq_readback_uri);
+      httpd_uri_t dac_diag_get_uri = {.uri = "/api/dac/diag",
+                                      .method = HTTP_GET,
+                                      .handler = dac_diag_get_handler};
+      register_uri(&dac_diag_get_uri);
+    }
 #endif
+  }
 #endif
 
 #ifdef CONFIG_DAC_TAS57XX
-  httpd_uri_t hf_page_uri = {
-      .uri = "/hf", .method = HTTP_GET, .handler = hf_page_handler};
-  register_uri(&hf_page_uri);
+  if (board_dac_is(BOARD_DAC_TAS57XX)) {
+    httpd_uri_t hf_page_uri = {
+        .uri = "/hf", .method = HTTP_GET, .handler = hf_page_handler};
+    register_uri(&hf_page_uri);
 
-  httpd_uri_t hf1_get_uri = {
-      .uri = "/api/hf1", .method = HTTP_GET, .handler = hf1_get_handler};
-  register_uri(&hf1_get_uri);
+    httpd_uri_t hf1_get_uri = {
+        .uri = "/api/hf1", .method = HTTP_GET, .handler = hf1_get_handler};
+    register_uri(&hf1_get_uri);
 
-  httpd_uri_t hf1_post_uri = {
-      .uri = "/api/hf1", .method = HTTP_POST, .handler = hf1_post_handler};
-  register_uri(&hf1_post_uri);
+    httpd_uri_t hf1_post_uri = {
+        .uri = "/api/hf1", .method = HTTP_POST, .handler = hf1_post_handler};
+    register_uri(&hf1_post_uri);
 
-  httpd_uri_t hf1_commit_uri = {.uri = "/api/hf1/commit",
-                                .method = HTTP_POST,
-                                .handler = hf1_commit_handler};
-  register_uri(&hf1_commit_uri);
-
-  httpd_uri_t hf1_revert_uri = {.uri = "/api/hf1/revert",
-                                .method = HTTP_POST,
-                                .handler = hf1_revert_handler};
-  register_uri(&hf1_revert_uri);
-
-  httpd_uri_t hf3_get_uri = {
-      .uri = "/api/hf3", .method = HTTP_GET, .handler = hf3_get_handler};
-  register_uri(&hf3_get_uri);
-
-  httpd_uri_t hf3_post_uri = {
-      .uri = "/api/hf3", .method = HTTP_POST, .handler = hf3_post_handler};
-  register_uri(&hf3_post_uri);
-
-  httpd_uri_t hf3_commit_uri = {.uri = "/api/hf3/commit",
-                                .method = HTTP_POST,
-                                .handler = hf3_commit_handler};
-  register_uri(&hf3_commit_uri);
-
-  httpd_uri_t hf3_revert_uri = {.uri = "/api/hf3/revert",
-                                .method = HTTP_POST,
-                                .handler = hf3_revert_handler};
-  register_uri(&hf3_revert_uri);
-
-  httpd_uri_t hf_flow_get_uri = {.uri = "/api/hf/flow",
-                                 .method = HTTP_GET,
-                                 .handler = hf_flow_get_handler};
-  register_uri(&hf_flow_get_uri);
-
-  httpd_uri_t hf_flow_post_uri = {.uri = "/api/hf/flow",
+    httpd_uri_t hf1_commit_uri = {.uri = "/api/hf1/commit",
                                   .method = HTTP_POST,
-                                  .handler = hf_flow_post_handler};
-  register_uri(&hf_flow_post_uri);
+                                  .handler = hf1_commit_handler};
+    register_uri(&hf1_commit_uri);
+
+    httpd_uri_t hf1_revert_uri = {.uri = "/api/hf1/revert",
+                                  .method = HTTP_POST,
+                                  .handler = hf1_revert_handler};
+    register_uri(&hf1_revert_uri);
+
+    httpd_uri_t hf3_get_uri = {
+        .uri = "/api/hf3", .method = HTTP_GET, .handler = hf3_get_handler};
+    register_uri(&hf3_get_uri);
+
+    httpd_uri_t hf3_post_uri = {
+        .uri = "/api/hf3", .method = HTTP_POST, .handler = hf3_post_handler};
+    register_uri(&hf3_post_uri);
+
+    httpd_uri_t hf3_commit_uri = {.uri = "/api/hf3/commit",
+                                  .method = HTTP_POST,
+                                  .handler = hf3_commit_handler};
+    register_uri(&hf3_commit_uri);
+
+    httpd_uri_t hf3_revert_uri = {.uri = "/api/hf3/revert",
+                                  .method = HTTP_POST,
+                                  .handler = hf3_revert_handler};
+    register_uri(&hf3_revert_uri);
+
+    httpd_uri_t hf4_get_uri = {
+        .uri = "/api/hf4", .method = HTTP_GET, .handler = hf4_get_handler};
+    register_uri(&hf4_get_uri);
+
+    httpd_uri_t hf4_post_uri = {
+        .uri = "/api/hf4", .method = HTTP_POST, .handler = hf4_post_handler};
+    register_uri(&hf4_post_uri);
+
+    httpd_uri_t hf4_commit_uri = {.uri = "/api/hf4/commit",
+                                  .method = HTTP_POST,
+                                  .handler = hf4_commit_handler};
+    register_uri(&hf4_commit_uri);
+
+    httpd_uri_t hf4_revert_uri = {.uri = "/api/hf4/revert",
+                                  .method = HTTP_POST,
+                                  .handler = hf4_revert_handler};
+    register_uri(&hf4_revert_uri);
+
+    httpd_uri_t hf_flow_get_uri = {.uri = "/api/hf/flow",
+                                   .method = HTTP_GET,
+                                   .handler = hf_flow_get_handler};
+    register_uri(&hf_flow_get_uri);
+
+    httpd_uri_t hf_flow_post_uri = {.uri = "/api/hf/flow",
+                                    .method = HTTP_POST,
+                                    .handler = hf_flow_post_handler};
+    register_uri(&hf_flow_post_uri);
+  }
 #endif
 
   log_stream_register(s_server);

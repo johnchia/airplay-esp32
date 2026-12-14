@@ -33,6 +33,7 @@
 #define PCM51XX_REG_PLL_REF    0x0D // SREF[6:4]: 000 SCK, 001 BCK
 #define PCM51XX_REG_IGNORE_ERR 0x25 // clock error detection masks
 #define PCM51XX_REG_DAC_ROUTING 0x2A // data path: 0x11 = L->L, R->R
+#define PCM51XX_REG_DSP_PROGRAM 0x2B // PSEL[4:0]: interpolation filter
 #define PCM51XX_REG_VOL_L       0x3D // digital volume left, 0x30 = 0 dB
 #define PCM51XX_REG_VOL_R       0x3E // digital volume right
 #define PCM51XX_REG_CLK_STATUS  0x5E // read-only clock detection flags
@@ -69,11 +70,8 @@
 #define PCM51XX_VOL_MIN_DB   (-103.0f)
 
 #define I2C_LINE_SPEED       100000
+#define PCM51XX_DEFAULT_ADDR 0x4D
 #define I2C_PROBE_TIMEOUT_MS 50
-
-#ifndef CONFIG_DAC_ENABLE_GPIO
-#define CONFIG_DAC_ENABLE_GPIO -1
-#endif
 
 static const char TAG[] = "PCM51xx DAC";
 
@@ -83,6 +81,10 @@ static SemaphoreHandle_t s_mutex = NULL;
 static bool s_initialized = false;
 static dac_power_mode_t s_power_state = DAC_POWER_OFF;
 static float s_volume_db = -15.0f;
+// P0-R43 PSEL as read back after the reset, for the output delay. The driver
+// never changes it, so it is the reset default (1, the normal FIR) unless the
+// part says otherwise. 0 until read: no figure.
+static volatile uint8_t s_dsp_program;
 
 static esp_err_t wr(uint8_t reg, uint8_t val) {
   esp_err_t err = board_i2c_write(s_dev, reg, &val, 1);
@@ -94,12 +96,8 @@ static esp_err_t wr(uint8_t reg, uint8_t val) {
 }
 
 static esp_err_t set_enable_pin(bool on) {
-#if CONFIG_DAC_ENABLE_GPIO >= 0
-  return gpio_set_level(CONFIG_DAC_ENABLE_GPIO, on ? 1 : 0);
-#else
-  (void)on;
-  return ESP_OK;
-#endif
+  int pin = dac_hw()->enable_gpio;
+  return pin >= 0 ? gpio_set_level(pin, on ? 1 : 0) : ESP_OK;
 }
 
 // Best effort after a bus error: XSMT can still silence the output even when
@@ -169,6 +167,13 @@ static esp_err_t configure_locked(void) {
                       "Clock setup failed");
   ESP_RETURN_ON_ERROR(wr(PCM51XX_REG_DAC_ROUTING, PCM51XX_ROUTE_STEREO), TAG,
                       "Routing failed");
+  // The interpolation filter sets the output delay. Read rather than assumed:
+  // a failed read only loses the figure.
+  uint8_t psel = 0;
+  s_dsp_program =
+      board_i2c_read(s_dev, PCM51XX_REG_DSP_PROGRAM, &psel, 1) == ESP_OK
+          ? (uint8_t)(psel & 0x1F)
+          : 0;
 
   // Analog gain: 0 dB (2V RMS) or -6 dB (1V RMS), per Kconfig. Lives on
   // page 1; select page 0 again immediately after so every register access
@@ -206,29 +211,28 @@ static esp_err_t pcm51xx_init(void *i2c_bus) {
   s_bus = (i2c_master_bus_handle_t)i2c_bus;
   esp_err_t err;
 
-#if CONFIG_DAC_ENABLE_GPIO >= 0
-  gpio_config_t io_conf = {
-      .pin_bit_mask = (1ULL << CONFIG_DAC_ENABLE_GPIO),
-      .mode = GPIO_MODE_OUTPUT,
-      .pull_up_en = GPIO_PULLUP_DISABLE,
-      .pull_down_en = GPIO_PULLDOWN_DISABLE,
-      .intr_type = GPIO_INTR_DISABLE,
-  };
-  err = gpio_config(&io_conf);
-  if (err != ESP_OK) {
-    ESP_LOGE(TAG, "Failed to configure DAC enable GPIO %d",
-             CONFIG_DAC_ENABLE_GPIO);
-    goto fail;
+  const int enable_pin = dac_hw()->enable_gpio;
+  if (enable_pin >= 0) {
+    gpio_config_t io_conf = {
+        .pin_bit_mask = (1ULL << enable_pin),
+        .mode = GPIO_MODE_OUTPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    err = gpio_config(&io_conf);
+    if (err != ESP_OK) {
+      ESP_LOGE(TAG, "Failed to configure DAC enable GPIO %d", enable_pin);
+      goto fail;
+    }
+    err = set_enable_pin(false);
+    if (err != ESP_OK) {
+      goto fail;
+    }
+    ESP_LOGI(TAG, "DAC enable GPIO %d initialized (muted)", enable_pin);
   }
-  err = set_enable_pin(false);
-  if (err != ESP_OK) {
-    goto fail;
-  }
-  ESP_LOGI(TAG, "DAC enable GPIO %d initialized (muted)",
-           CONFIG_DAC_ENABLE_GPIO);
-#endif
 
-  uint8_t addr = CONFIG_PCM51XX_I2C_ADDR;
+  uint8_t addr = dac_hw()->i2c_addr ? dac_hw()->i2c_addr : PCM51XX_DEFAULT_ADDR;
   err = i2c_master_probe(s_bus, addr, I2C_PROBE_TIMEOUT_MS);
   if (err != ESP_OK) {
     // Fall back to scanning the four strap-selectable addresses.
@@ -244,7 +248,7 @@ static esp_err_t pcm51xx_init(void *i2c_bus) {
     }
     if (err != ESP_OK) {
       ESP_LOGW(TAG, "No PCM512x found on I2C (tried 0x%02X and 0x4C-0x4F)",
-               CONFIG_PCM51XX_I2C_ADDR);
+               addr);
       goto fail;
     }
   }
@@ -396,10 +400,32 @@ static void pcm51xx_on_i2s_started(uint32_t sample_rate_hz) {
   xSemaphoreGive(s_mutex);
 }
 
+// Group delay of the interpolation filter that P0-R43 PSEL selects, in input
+// sample periods (TI SLAS763C §7.5 "Delay time", and §8.3.4.2 Tables 9-20):
+// 1 normal x8 FIR 20 tS (the reset default), 2 low-latency IIR 3.5 tS,
+// 3 high-attenuation 33.7 tS, 7 ringing-less low-latency FIR 1.2 tS. The
+// fixed process flow (5) and RAM programs have no published figure. Q4.
+static uint32_t pcm51xx_output_delay_q4(uint32_t sample_rate_hz) {
+  (void)sample_rate_hz;
+  switch (s_dsp_program) {
+  case 1:
+    return 20U * 16U;
+  case 2:
+    return 56U; // 3.5
+  case 3:
+    return 539U; // 33.7
+  case 7:
+    return 19U; // 1.2
+  default:
+    return DAC_OUTPUT_DELAY_UNKNOWN;
+  }
+}
+
 const dac_ops_t dac_pcm51xx_ops = {
     .init = pcm51xx_init,
     .deinit = pcm51xx_deinit,
     .set_volume = pcm51xx_set_volume,
     .set_power_mode = pcm51xx_set_power_mode,
     .on_i2s_started = pcm51xx_on_i2s_started,
+    .output_delay_q4 = pcm51xx_output_delay_q4,
 };

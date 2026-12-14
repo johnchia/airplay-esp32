@@ -18,6 +18,7 @@ set( SRC_FILES
     "audio/audio_decode_worker.c"
     "audio/audio_crypto.c"
     "audio/audio_resample.c"
+    "audio/audio_latency.c"
     "rtsp/rtsp_server.c"
     "rtsp/rtsp_conn.c"
     "rtsp/rtsp_message.c"
@@ -25,6 +26,7 @@ set( SRC_FILES
     "rtsp/rtsp_fairplay.c"
     "rtsp/rtsp_crypto.c"
     "rtsp/rtsp_rsa.c"
+    "rtsp/rtsp_events.c"
     "plist/plist_xml.c"
     "plist/bplist_parser.c"
     "plist/bplist_builder.c"
@@ -32,6 +34,8 @@ set( SRC_FILES
     "hap/hap.c"
     "hap/hap_pair_verify.c"
     "hap/hap_pair_setup.c"
+    "hap/hap_pair_manage.c"
+    "hap/hap_pairings.c"
     "hap/hap_crypto.c"
     "hap/srp.c"
     "hap/tlv8.c"
@@ -55,12 +59,13 @@ set( SRC_FILES
 # carries weak defaults for the optional entry points, so a backend only has
 # to implement what it actually supports.
 list(APPEND SRC_FILES "audio/audio_output_common.c")
-if(CONFIG_AUDIO_OUTPUT_SPDIF)
-    list(APPEND SRC_FILES "audio/audio_output_spdif.c")
-elseif(CONFIG_AUDIO_OUTPUT_USB)
+if(CONFIG_AUDIO_OUTPUT_USB)
     list(APPEND SRC_FILES "audio/audio_output_usb.c")
 else()
+    # I2S, which hands over to S/PDIF when the board config says so.
     list(APPEND SRC_FILES "audio/audio_output.c")
+    list(APPEND SRC_FILES "audio/audio_output_spdif.c")
+    list(APPEND SRC_FILES "audio/audio_output_cursor.c")
     list(APPEND SRC_FILES "audio/audio_delay.c")
 endif()
 
@@ -73,7 +78,7 @@ endif()
 # Software parametric EQ for DACs without a DSP (I2S backend only), also
 # lent to a TAS58xx to compare its own EQ against
 if(CONFIG_AUDIO_EQ)
-    list(APPEND SRC_FILES "audio/audio_eq.c")
+    list(APPEND SRC_FILES "audio/audio_eq.c" "audio/audio_eq_role.c")
 endif()
 if(CONFIG_SOFTWARE_EQ_AB)
     list(APPEND SRC_FILES "audio/eq_ab.c")
@@ -127,6 +132,7 @@ set( DEPS
     mbedtls
     esp_driver_ledc
     boards
+    board_config
     dac
     dac_tas58xx
     dac_tas57xx
@@ -154,11 +160,6 @@ idf_component_register(
     INCLUDE_DIRS ${INC_DIRS}
     PRIV_REQUIRES ${DEPS}
 )
-
-# Enable function wrapping for abort() to intercept panics and mute GPIO
-if(CONFIG_BOARD_SQUEEZEAMP_COMMON)
-    target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,--wrap=abort")
-endif()
 
 # Composite UAC + HID device. CONFIG_USB_DEVICE_UAC_AS_PART makes
 # usb_device_uac withhold its own descriptors, tusb_config.h and include paths

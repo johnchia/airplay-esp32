@@ -76,7 +76,7 @@ dependencies:
   idf:
     source:
       type: idf
-    version: 6.1.0
+    version: 6.1.1
 direct_dependencies:
 - espressif/cjson
 - espressif/esp_audio_codec
@@ -84,6 +84,6 @@ direct_dependencies:
 - espressif/libsodium
 - espressif/mdns
 - espressif/w5500
-manifest_hash: 40a54e8dbe79f3373a2b42d16865822a1c7b6e0f1fbbae4979424df27f7aabdf
-target: esp32c5
+manifest_hash: 5be6a98fe4d43d1a38cae143053a891b0bc6e74abc33d8d4d5ec657d59d23754
+target: esp32
 version: 3.0.0

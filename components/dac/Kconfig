@@ -1,48 +1,44 @@
 menu "DAC Configuration"
 
+    # Each driver is a capability: compiled into the image so that a board
+    # whose config names it can use it. Which one runs, and how it is wired,
+    # is the board config's business (components/board_config), not Kconfig's.
+    # A small image (4 MB flash) can leave drivers out.
+
     config DAC_TAS57XX
-        bool "TI TAS57xx (TAS5754/TAS5756)"
-        default n
+        bool "TI TAS57xx (TAS5754/TAS5756) driver"
+        default y
         help
-            Build the TI TAS5754M / TAS5756M DAC/amplifier driver.
-            The board must register it at runtime via dac_register().
+            Build the TI TAS5754M / TAS5756M DAC/amplifier driver, for a
+            board config with "dac": {"type": "tas57xx"}.
 
     config DAC_TAS58XX
-        bool "TI TAS58xx (TAS5825M)"
-        default n
+        bool "TI TAS58xx (TAS5825M/TAS5805M) driver"
+        default y
         help
-            Build the TI TAS5825M DAC/amplifier driver.
-            The board must register it at runtime via dac_register().
+            Build the TI TAS5825M / TAS5805M DAC/amplifier driver, for a
+            board config with "dac": {"type": "tas58xx"}.
 
     config DAC_ES8311
-        bool "ESS ES8311 (stereo audio codec)"
-        default n
+        bool "ESS ES8311 (stereo audio codec) driver"
+        default y
         help
-            Build the ES8311 stereo audio codec driver.
-            The board must register it at runtime via dac_register().
+            Build the ES8311 codec driver, for a board config with
+            "dac": {"type": "es8311"}.
 
     config DAC_PCM51XX
-        bool "TI PCM512x (PCM5121/PCM5122/PCM5141/PCM5142)"
-        default n
+        bool "TI PCM512x (PCM5121/PCM5122/PCM5141/PCM5142) driver"
+        default y
         help
             Build the TI PCM512x I2C-controlled DAC driver (Sonocotta
-            HiFi-ESP32-Plus / Amped-ESP32-Plus). The board must register it
-            at runtime via dac_register().
+            HiFi-ESP32-Plus / Amped-ESP32-Plus), for a board config with
+            "dac": {"type": "pcm51xx"}.
 
     config DAC_ES8388
-        bool "ESS ES8388 (stereo audio codec)"
-        default n
+        bool "ESS ES8388 (stereo audio codec) driver"
+        default y
         help
-            Build the ES8388 stereo audio codec driver (e.g. AI-Thinker
-            ESP32-A1S Audio Kit). The board must register it at runtime via
-            dac_register().
-
-    config DAC_CONTROLS_VOLUME
-        bool
-        default y if DAC_TAS57XX || DAC_TAS58XX || DAC_ES8311 || DAC_ES8388 || DAC_PCM51XX
-        help
-            Hidden option. Set automatically when a hardware DAC driver is enabled.
-            When true, the DAC handles volume control and software attenuation
-            is skipped in the audio output path.
+            Build the ES8388 codec driver (e.g. AI-Thinker ESP32-A1S Audio
+            Kit), for a board config with "dac": {"type": "es8388"}.
 
 endmenu

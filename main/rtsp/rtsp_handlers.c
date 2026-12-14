@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "sodium.h"
 
@@ -27,9 +28,11 @@
 #include "dac.h"
 #endif
 #include "hap.h"
+#include "hap_pairings.h"
 #include "ntp_clock.h"
 #include "ptp_clock.h"
 #include "plist.h"
+#include "rtsp_events.h"
 #include "rtsp_fairplay.h"
 #include "rtsp_rsa.h"
 #include "settings.h"
@@ -43,6 +46,17 @@ static const char *TAG = "rtsp_handlers";
 
 uint64_t airplay_features(void) {
   return settings_airplay_v1() ? UINT64_C(0x5C4A00) : UINT64_C(0x1C340405C4A00);
+}
+
+#define STATUS_FLAG_AUDIO_LINK        (1U << 2)
+#define STATUS_FLAG_HK_ACCESS_CONTROL (1U << 10)
+
+uint32_t airplay_status_flags(void) {
+  uint32_t flags = STATUS_FLAG_AUDIO_LINK;
+  if (!settings_airplay_v1() && hap_homekit_access_control()) {
+    flags |= STATUS_FLAG_HK_ACCESS_CONTROL;
+  }
+  return flags;
 }
 
 // ============================================================================
@@ -95,6 +109,9 @@ bool rtsp_codec_configure(int64_t type_id, audio_format_t *fmt,
 // ~2 s (88200 samples) ahead of this deadline.
 #define AIRPLAY_RT_LATENCY_DEFAULT_SAMPLES 11025
 static int event_client_socket = -1;
+// Guards event_client_socket between the event task (accept,
+// close) and rtsp_events.c (POST /command and its response)
+static SemaphoreHandle_t event_io_mutex = NULL;
 static int event_listen_socket = -1;
 static TaskHandle_t event_task_handle = NULL;
 static volatile bool event_task_should_stop = false;
@@ -241,10 +258,18 @@ static void event_port_task(void *pvParameters) {
         break; // Don't continue - socket is likely invalid
       }
 
+      xSemaphoreTake(event_io_mutex, portMAX_DELAY);
       if (event_client_socket >= 0) {
         close(event_client_socket);
       }
       event_client_socket = client;
+      // Answers to POST /command arrive within ms; never block the caller
+      // (button task, web UI) for long
+      struct timeval rcv_timeout = {.tv_sec = 1, .tv_usec = 0};
+      setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &rcv_timeout,
+                 sizeof(rcv_timeout));
+      rtsp_events_on_client();
+      xSemaphoreGive(event_io_mutex);
       ESP_LOGI(TAG, "Event client connected");
       playback_events_emit(PLAYBACK_SOURCE_AIRPLAY, PLAYBACK_EVENT_CONNECTED,
                            NULL);
@@ -265,22 +290,39 @@ static void event_port_task(void *pvParameters) {
           break;
         }
         if (ret > 0 && FD_ISSET(event_client_socket, &cfds)) {
+          // A response to POST /command also makes the socket
+          // readable. Peek without blocking under the lock (rtsp_events.c
+          // reads it), and give the reader time instead of spinning.
           char buf[16];
-          ssize_t n = recv(event_client_socket, buf, sizeof(buf), MSG_PEEK);
-          if (n <= 0) {
+          xSemaphoreTake(event_io_mutex, portMAX_DELAY);
+          ssize_t n = recv(event_client_socket, buf, sizeof(buf),
+                           MSG_PEEK | MSG_DONTWAIT);
+          bool closed =
+              n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK);
+          if (closed) {
             close(event_client_socket);
             event_client_socket = -1;
+          }
+          xSemaphoreGive(event_io_mutex);
+          if (closed) {
             break;
+          }
+          if (n > 0) {
+            vTaskDelay(pdMS_TO_TICKS(20));
           }
         }
       }
     }
   }
 
+  xSemaphoreTake(event_io_mutex, portMAX_DELAY);
   if (event_client_socket >= 0) {
     close(event_client_socket);
     event_client_socket = -1;
   }
+  // The keys end with the event port
+  rtsp_events_clear();
+  xSemaphoreGive(event_io_mutex);
   event_listen_socket = -1;
   event_task_handle = NULL;
   vTaskDelete(NULL);
@@ -301,6 +343,12 @@ esp_err_t rtsp_start_event_port_task(int listen_socket) {
       return ESP_ERR_INVALID_STATE;
     }
   }
+  if (event_io_mutex == NULL) {
+    event_io_mutex = xSemaphoreCreateMutex();
+    if (event_io_mutex == NULL) {
+      return ESP_ERR_NO_MEM;
+    }
+  }
   event_task_should_stop = false;
   event_listen_socket = -1;
   event_task_handle = NULL;
@@ -317,6 +365,25 @@ esp_err_t rtsp_start_event_port_task(int listen_socket) {
 
 int rtsp_event_port_listen_socket(void) {
   return event_listen_socket;
+}
+
+// See rtsp_handlers.h
+int rtsp_event_client_lock(void) {
+  if (event_io_mutex == NULL) {
+    return -1;
+  }
+  xSemaphoreTake(event_io_mutex, portMAX_DELAY);
+  return event_client_socket;
+}
+
+void rtsp_event_client_unlock(void) {
+  if (event_io_mutex != NULL) {
+    xSemaphoreGive(event_io_mutex);
+  }
+}
+
+bool rtsp_event_client_connected(void) {
+  return event_client_socket >= 0;
 }
 
 void rtsp_stop_event_port_task(void) {
@@ -567,12 +634,18 @@ static void handle_options(int socket, rtsp_conn_t *conn,
                      0);
 }
 
+// Match a request path against a route, ignoring any query string.
+static bool path_is(const char *path, const char *route) {
+  size_t n = strlen(route);
+  return strncmp(path, route, n) == 0 && (path[n] == '\0' || path[n] == '?');
+}
+
 static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
                        const uint8_t *raw, size_t raw_len) {
   (void)raw;
   (void)raw_len;
 
-  if (strcmp(req->path, "/info") == 0) {
+  if (path_is(req->path, "/info")) {
     // Build info response
     char device_id[18];
     char device_name[65];
@@ -586,9 +659,10 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
 
     if (request_uses_rtsp(req)) {
       static uint8_t body[1024];
-      size_t body_len =
-          bplist_build_info_response(body, sizeof(body), device_id, device_name,
-                                     pk, 32, features, protocol_version);
+      size_t body_len = bplist_build_info_response(
+          body, sizeof(body), device_id, device_name, AIRPLAY_MODEL, pk, 32,
+          features, protocol_version, airplay_status_flags(), hap_get_pi(),
+          hap_get_psi());
       if (body_len == 0) {
         ESP_LOGE(TAG, "Failed to build binary /info response");
         rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
@@ -610,13 +684,14 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
 
     plist_dict_string(&p, "deviceid", device_id);
     plist_dict_uint(&p, "features", features);
-    plist_dict_string(&p, "model", "AudioAccessory5,1");
+    plist_dict_string(&p, "model", AIRPLAY_MODEL);
     plist_dict_string(&p, "protovers", "1.1");
     plist_dict_string(&p, "srcvers", "377.40.00");
     plist_dict_int(&p, "vv", protocol_version);
-    plist_dict_int(&p, "statusFlags", 4);
+    plist_dict_int(&p, "statusFlags", airplay_status_flags());
     plist_dict_data(&p, "pk", pk, 32);
-    plist_dict_string(&p, "pi", "00000000-0000-0000-0000-000000000000");
+    plist_dict_string(&p, "pi", hap_get_pi());
+    plist_dict_string(&p, "psi", hap_get_psi());
     plist_dict_string(&p, "name", device_name);
 
     // Audio formats array
@@ -665,6 +740,123 @@ static void handle_get(int socket, rtsp_conn_t *conn, const rtsp_request_t *req,
                               "Not Found", 9);
     }
   }
+}
+
+/* POST /pair-add, /pair-remove, /pair-list. The Home app and home hubs send
+ * these over a pair-verified (encrypted) session; anything else is refused
+ * before the request is even parsed. */
+static void handle_pair_manage(int socket, rtsp_conn_t *conn,
+                               const rtsp_request_t *req) {
+  static const uint8_t refused[] = {
+      TLV_TYPE_STATE, 1, 2, TLV_TYPE_ERROR, 1, TLV_ERROR_AUTHENTICATION};
+  const char *const ctype = "Content-Type: application/octet-stream\r\n";
+
+  if (!conn->hap_session || !conn->encrypted_mode || !req->body ||
+      req->body_len == 0) {
+    ESP_LOGW(TAG, "%s refused: not on an encrypted session", req->path);
+    rtsp_send_response(socket, conn, 200, "OK", req->cseq, ctype,
+                       (const char *)refused, sizeof(refused));
+    return;
+  }
+
+  // Room for 16 pairings in a /pair-list answer.
+  const size_t capacity = 2048;
+  uint8_t *response = malloc(capacity);
+  if (!response) {
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+    return;
+  }
+
+  size_t response_len = 0;
+  esp_err_t err;
+  if (strstr(req->path, "/pair-add")) {
+    err = hap_pair_add(conn->hap_session, req->body, req->body_len, response,
+                       capacity, &response_len);
+  } else if (strstr(req->path, "/pair-remove")) {
+    err = hap_pair_remove(conn->hap_session, req->body, req->body_len, response,
+                          capacity, &response_len);
+  } else {
+    err = hap_pair_list(conn->hap_session, req->body, req->body_len, response,
+                        capacity, &response_len);
+  }
+
+  if (err == ESP_OK) {
+    rtsp_send_response(socket, conn, 200, "OK", req->cseq, ctype,
+                       (const char *)response, response_len);
+  } else {
+    ESP_LOGE(TAG, "%s failed: %s", req->path, esp_err_to_name(err));
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+  }
+  free(response);
+}
+
+/* POST /configure. The Home app sends the speaker's HomeKit settings in a
+ * ConfigurationDictionary (Enable_HK_Access_Control, Access_Control_Level,
+ * Device_Name, Password) and expects the accessory's identity back:
+ * Identifier (pi), Enable_HK_Access_Control, PublicKey, Device_Name and
+ * Access_Control_Level. Turning access control on sets status flag bit 10,
+ * which the mDNS records pick up through the pairing store's change
+ * callback. */
+static void handle_configure(int socket, rtsp_conn_t *conn,
+                             const rtsp_request_t *req) {
+  static const char dict[] = "ConfigurationDictionary";
+  bool access_control = hap_homekit_access_control();
+  uint8_t acl = hap_homekit_acl();
+
+  if (req->body && req->body_len >= 8 &&
+      memcmp(req->body, "bplist00", 8) == 0) {
+    bool enable = false;
+    if (bplist_find_nested_bool(req->body, req->body_len, dict,
+                                "Enable_HK_Access_Control", &enable)) {
+      access_control = enable;
+    }
+    int64_t level = 0;
+    if (bplist_find_nested_int(req->body, req->body_len, dict,
+                               "Access_Control_Level", &level)) {
+      acl = (uint8_t)(level < 0 ? 0 : level > 255 ? 255 : level);
+    }
+    char password[65];
+    if (bplist_find_nested_string(req->body, req->body_len, dict, "Password",
+                                  password, sizeof(password)) &&
+        password[0] != '\0') {
+      // Speaker passwords are not implemented; say so rather than pretend.
+      ESP_LOGW(TAG, "/configure: Home app set a speaker password, which this "
+                    "firmware does not support; it is ignored");
+    }
+    sodium_memzero(password, sizeof(password));
+  } else {
+    ESP_LOGW(TAG, "/configure without a binary plist; reporting current state");
+  }
+
+  ESP_LOGI(TAG, "/configure: HomeKit access control %s, level %u",
+           access_control ? "on" : "off", acl);
+  esp_err_t err = hap_homekit_set_config(access_control, acl);
+  if (err != ESP_OK) {
+    // Answering 200 would tell the Home app the settings took, and they would
+    // be gone after a restart.
+    ESP_LOGE(TAG, "/configure: could not store settings: %s",
+             esp_err_to_name(err));
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+    return;
+  }
+
+  char device_name[65];
+  settings_get_device_name(device_name, sizeof(device_name));
+  uint8_t body[512];
+  size_t body_len = bplist_build_configure_response(
+      body, sizeof(body), hap_get_pi(), access_control, hap_get_public_key(),
+      HAP_ED25519_PUBLIC_KEY_SIZE, device_name, acl);
+  if (body_len == 0) {
+    rtsp_send_response(socket, conn, 500, "Internal Error", req->cseq, NULL,
+                       NULL, 0);
+    return;
+  }
+  rtsp_send_response(socket, conn, 200, "OK", req->cseq,
+                     "Content-Type: application/x-apple-binary-plist\r\n",
+                     (const char *)body, body_len);
 }
 
 static void handle_post(int socket, rtsp_conn_t *conn,
@@ -812,6 +1004,14 @@ static void handle_post(int socket, rtsp_conn_t *conn,
     }
 
     free(response);
+
+  } else if (strstr(req->path, "/pair-add") ||
+             strstr(req->path, "/pair-remove") ||
+             strstr(req->path, "/pair-list")) {
+    handle_pair_manage(socket, conn, req);
+
+  } else if (strstr(req->path, "/configure")) {
+    handle_configure(socket, conn, req);
 
   } else if (strstr(req->path, "/fp-setup")) {
     uint8_t *fp_response = NULL;
@@ -1267,6 +1467,39 @@ static void handle_setup(int socket, rtsp_conn_t *conn,
     }
 
     ESP_LOGI(TAG, "SETUP: Initial connection setup (no streams)");
+
+    // AirPlay 2 with NTP timing (senders that time a realtime stream with
+    // NTP, as OwnTone does): the sender answers timing requests on timingPort
+    // and its sync packets carry that NTP clock.
+    char timing_protocol[8] = {0};
+    if (is_bplist &&
+        bplist_find_string(body, body_len, "timingProtocol", timing_protocol,
+                           sizeof(timing_protocol)) &&
+        strcmp(timing_protocol, "NTP") == 0) {
+      int64_t timing_port = 0;
+      if (bplist_find_int(body, body_len, "timingPort", &timing_port) &&
+          timing_port > 0 && timing_port <= UINT16_MAX) {
+        conn->client_timing_port = (uint16_t)timing_port;
+        ESP_LOGI(TAG, "SETUP: NTP timing, client timing port %u",
+                 conn->client_timing_port);
+        if (!start_ntp_timing_or_fail(socket, conn, req)) {
+          return;
+        }
+      } else {
+        // Without a clock the session's anchors can never be scheduled.
+        ESP_LOGW(TAG,
+                 "SETUP: NTP timing requested without a usable timingPort");
+      }
+    }
+
+    // Remote control over the event channel needs the group
+    // UUID (destination of the commands) and the session's event keys
+    if (is_bplist) {
+      char group_uuid[64] = "";
+      bplist_find_string(body, body_len, "groupUUID", group_uuid,
+                         sizeof(group_uuid));
+      rtsp_events_setup(conn->hap_session, group_uuid);
+    }
 
     if (is_bplist) {
       uint8_t plist_body[128];
@@ -1998,6 +2231,26 @@ static void handle_setrateanchortime(int socket, rtsp_conn_t *conn,
   rtsp_send_ok(socket, conn, req->cseq);
 }
 
+typedef struct {
+  uint32_t ips[8];
+  size_t count;
+} peer_list_t;
+
+static void collect_peer(const char *str, void *ctx) {
+  peer_list_t *peers = ctx;
+  struct in_addr addr;
+  if (peers->count >= sizeof(peers->ips) / sizeof(peers->ips[0]) ||
+      inet_pton(AF_INET, str, &addr) != 1) {
+    return;
+  }
+  for (size_t i = 0; i < peers->count; i++) {
+    if (peers->ips[i] == addr.s_addr) {
+      return;
+    }
+  }
+  peers->ips[peers->count++] = addr.s_addr;
+}
+
 static void handle_setpeers(int socket, rtsp_conn_t *conn,
                             const rtsp_request_t *req, const uint8_t *raw,
                             size_t raw_len) {
@@ -2009,15 +2262,22 @@ static void handle_setpeers(int socket, rtsp_conn_t *conn,
 
   ESP_LOGI(TAG, "%s: body_len=%zu", req->method, body_len);
   if (body && body_len >= 8 && memcmp(body, "bplist00", 8) == 0) {
-    ESP_LOGI(TAG, "SETPEERS: got bplist");
+    // The group's IPv4 addresses, wherever they sit: SETPEERS is an array of
+    // address strings, SETPEERSX an array of dictionaries whose Addresses
+    // arrays hold them.  Anything else (IPv6, keys, IDs) does not parse.
+    peer_list_t peers = {0};
+    bplist_for_each_string(body, body_len, collect_peer, &peers);
+    ptp_clock_set_peers(peers.ips, peers.count);
+    ESP_LOGI(TAG, "%s: %u IPv4 peer(s)", req->method, (unsigned)peers.count);
   }
 
-  // PTP peers changed — the PTP clock will re-lock to the new master on
-  // its own.  Do NOT reset the audio timing anchor here: the anchor's
-  // network_time_ns is in absolute PTP time, and compute_early_us
-  // auto-corrects via ptp_clock_get_offset_ns() as PTP re-locks.
-  // Resetting mid-stream orphans the pre-buffer (up to ~23 s of audio)
-  // with no valid anchor, causing consecutive-early detection to
+  // PTP peers changed.  If the grandmaster moves to one of them (a HomePod
+  // joining takes it from the phone), ptp_clock follows it once the anchor's
+  // master goes quiet, in the anchor's timeline.  Do NOT reset the audio timing
+  // anchor here: the anchor's network_time_ns is in absolute PTP time, and
+  // compute_early_us auto-corrects via ptp_clock_get_offset_ns() as PTP
+  // re-locks. Resetting mid-stream orphans the pre-buffer (up to ~23 s of
+  // audio) with no valid anchor, causing consecutive-early detection to
   // invalidate the anchor and break playback.
   ESP_LOGI(TAG, "SETPEERS: PTP peers changed, clock will re-lock");
 
