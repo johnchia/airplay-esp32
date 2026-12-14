@@ -3804,10 +3804,19 @@ static void analog_gain_update(void) {
   REG_LOCK();
   const float db = analog_gain_target();
   if (db != s_analog_db) {
+    /* The HomePod curve sets its level at the output, so the volume moves
+     * the other way. Whichever of the two turns the level down goes first:
+     * the analog gain steps at once, and a rise ahead of the volume would
+     * play a burst louder than asked for. */
+    const bool volume_too = s_volume_curve == TAS58XX_VOLUME_CURVE_HOMEPOD;
+    const bool rising = db > s_analog_db; // false while it is unset (NAN)
     s_analog_db = db;
+    if (volume_too && rising) {
+      tas58xx_apply_volume_locked();
+    }
     tas58xx_apply_again_locked();
-    if (s_volume_curve == TAS58XX_VOLUME_CURVE_HOMEPOD) {
-      tas58xx_apply_volume_locked(); // its level is set at the output
+    if (volume_too && !rising) {
+      tas58xx_apply_volume_locked();
     }
     if (!s_analog_auto) {
       ESP_LOGI(TAG, "Analog gain: %.1f dB, set by hand", db);

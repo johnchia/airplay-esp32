@@ -1018,8 +1018,9 @@ static esp_err_t get_half_db(const char *key, float *db) {
   return err;
 }
 
-static esp_err_t set_half_db(const char *key, const char *what, float db) {
-  if (!(db >= -60.0f && db <= 0.0f)) {
+static esp_err_t set_half_db_in(const char *key, const char *what, float db,
+                                float min_db, float max_db) {
+  if (!(db >= min_db && db <= max_db)) {
     return ESP_ERR_INVALID_ARG;
   }
 
@@ -1042,6 +1043,10 @@ static esp_err_t set_half_db(const char *key, const char *what, float db) {
     ESP_LOGE(TAG, "Failed to save %s: %s", what, esp_err_to_name(err));
   }
   return err;
+}
+
+static esp_err_t set_half_db(const char *key, const char *what, float db) {
+  return set_half_db_in(key, what, db, -60.0f, 0.0f);
 }
 
 esp_err_t settings_get_full_volume_db(float *db) {
@@ -1088,7 +1093,9 @@ esp_err_t settings_get_volume_trim_db(float *db) {
 }
 
 esp_err_t settings_set_volume_trim_db(float db) {
-  return set_half_db(NVS_KEY_VOLUME_TRIM, "volume curve trim", db);
+  // A trim goes either way, as far as an int8 of half dB holds.
+  return set_half_db_in(NVS_KEY_VOLUME_TRIM, "volume curve trim", db, -60.0f,
+                        60.0f);
 }
 
 esp_err_t settings_get_analog_gain_db(float *db) {

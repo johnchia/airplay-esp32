@@ -1243,13 +1243,22 @@ static esp_err_t digital_gain_post_handler(httpd_req_t *req) {
                           "or {\"trim_db\": -20..20}");
       return ESP_FAIL;
     }
+    esp_err_t saved = ESP_OK;
     if (picked != dac_tas58xx_get_volume_curve()) {
       dac_tas58xx_set_volume_curve(picked);
-      settings_set_volume_curve(dac_tas58xx_volume_curve_name(picked));
+      saved = settings_set_volume_curve(dac_tas58xx_volume_curve_name(picked));
     }
     if (has_trim) {
       dac_tas58xx_set_volume_trim_db((float)trim_db);
-      settings_set_volume_trim_db(dac_tas58xx_get_volume_trim_db());
+      const esp_err_t err =
+          settings_set_volume_trim_db(dac_tas58xx_get_volume_trim_db());
+      saved = saved == ESP_OK ? err : saved;
+    }
+    if (saved != ESP_OK) {
+      // In force until the next restart, but not kept: say so.
+      httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR,
+                          "Applied, but could not be saved");
+      return ESP_FAIL;
     }
     return send_digital_gain(req);
   }
