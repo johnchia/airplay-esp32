@@ -20,6 +20,7 @@
 #include "driver/i2c_master.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -1899,6 +1900,26 @@ static uint8_t tas58xx_dig_vol_reg(const tas58xx_dev_t *dev) {
   return tas58xx_db_to_reg(tas58xx_map_volume_db(s_last_airplay_db));
 }
 
+/* DIG_VOL as the chips were last sent it by a volume change. */
+static uint8_t s_vol_reg_sent = DIG_VOL_MUTE;
+
+/* The chip ramps a new DIG_VOL at 0.5 dB a sample (DIG_VOL_CTRL1), so a 6 dB
+ * change is over in a quarter of a millisecond: a step in the waveform, and
+ * a click when it lands on a peak. While playing, a change is sent as up to
+ * VOL_GLIDE_STEPS smaller ones VOL_GLIDE_STEP_US apart, about 40 ms in all.
+ * The tick is 10 ms, too coarse to wait this out, so the wait is a busy one,
+ * with REG_LOCK held. */
+#define VOL_GLIDE_STEPS   12
+#define VOL_GLIDE_STEP_US 3000
+
+static void vol_write_all_locked(uint8_t reg) {
+  for (int i = 0; i < s_dev_count; i++) {
+    s_cur = &s_devs[i];
+    tas58xx_write_reg(REG_DIG_VOL, reg);
+  }
+  s_cur = NULL;
+}
+
 // Re-apply the cached master volume to every chip. Per-output level lives in
 // the input mixer, not here. Assumes REG_LOCK is held.
 static void tas58xx_apply_volume_locked(void) {
@@ -1913,11 +1934,22 @@ static void tas58xx_apply_volume_locked(void) {
              (float)(DIG_VOL_0DB - (int)reg) * 0.5f);
   }
 
-  for (int i = 0; i < s_dev_count; i++) {
-    s_cur = &s_devs[i];
-    tas58xx_write_reg(REG_DIG_VOL, reg);
+  /* A glide only between two audible levels while playing: into or out of
+   * mute the chip's own ramp is the fade, and an idle amp has nothing to
+   * click. */
+  int from = s_vol_reg_sent;
+  if (s_requested_mode == DAC_POWER_ON && from != DIG_VOL_MUTE &&
+      reg != DIG_VOL_MUTE) {
+    const int span = abs((int)reg - from);
+    const int step = (span + VOL_GLIDE_STEPS - 1) / VOL_GLIDE_STEPS;
+    while (abs((int)reg - from) > step) {
+      from += (int)reg > from ? step : -step;
+      vol_write_all_locked((uint8_t)from);
+      esp_rom_delay_us(VOL_GLIDE_STEP_US);
+    }
   }
-  s_cur = NULL;
+  vol_write_all_locked(reg);
+  s_vol_reg_sent = reg;
 }
 
 /* At 0 dB analog gain, full scale drives the output to 29.5 V peak (the
