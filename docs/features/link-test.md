@@ -209,3 +209,123 @@ frames of a run are not yet counted either way.
 - A listener cannot yet leave the home Wi-Fi for a run and report afterwards, so runs on
   a channel other than the router's need listeners with no stored network.
 - Alignment between listeners is not measured.
+
+## Relay link latency test, 2026-12-10
+
+Chain: S3 (relay main) → UART → relay C5 → ESP-NOW, channel 165 → listener C5
+→ MAX98357A → speaker. Measured with an ICS-43434 microphone on the S3, a few
+centimetres from the speaker. Test signals only, no AirPlay playback.
+
+Latency here is the time from the S3 handing a sample to its output stage to
+the sound reaching the microphone. It is the blip's arrival after its due time
+on the S3 plus the S3's render lead (about 51.5 ms).
+
+### Result
+
+| Setup | Listener delay (`play_ms`) | Total latency | Drops |
+|---|---|---|---|
+| Before the fix, 1536-sample frames, 8×256 ring | 120 | about 166 ms (the tone hour read 154.3–156.4 ms after due) | 0 in 1 h |
+| Fix on both ends, same frames | 120 | about 126 ms | not run long |
+| Fix, 512-sample frames, FEC 2+2, listener ring 4×128 | 120 | about 126.5 ms | not run long |
+| Same | 70 | about 77 ms | 0 in 200 s |
+| Same | 55 | about 61 ms | 0 in 200 s |
+| Same | 50 | **about 56.5 ms** | 0 in 1 h (see below) |
+| Same | 45 | about 51.5 ms | 0 in 200 s |
+
+The target was 50–60 ms.
+
+### The hour at 50 ms (20:44–21:44)
+
+- Blips: 5.00–5.09 ms after due at the start and at the end.
+- Tone correlator: 1,697 estimates, 5.20–5.43 ms after due.
+- Listener: 0 late frames, 0 lost frames, 15 rebuilt from parity, one
+  concealment of 3 samples at lock-on.
+- ESP-NOW: 310,081 frames, 1,240,324 packets, 0 failed, 0 given up.
+- UART: 0 CRC errors, 0 lost.
+- One half-second cluster of 10 microphone events at 20:50:31 (dips up to
+  9.4 dB). Nothing in the link counts matches it. The tone was only about 7 dB
+  above the microphone's noise floor at this level, so a sound in the room is
+  the likely cause. Not proven.
+
+### What was wrong
+
+`i2s_channel_write` fills the buffer that has just finished playing, so a
+sample plays a whole ring later (8 × 256 frames = 46.4 ms). After a fresh
+enable the firmware's count of frames submitted but not yet sent read near
+zero, so the output played about 36 ms later than the firmware believed.
+`output_cursor_sync()` in `audio_output.c` now finds the buffer boundary with
+short silent writes and sets the count to the true ring delay.
+
+Checked on the S3's own speaker: 37.3 ms with 8 buffers, 14.1 ms with 4, a
+difference of exactly 4 buffers.
+
+### Not yet checked
+
+- The fix during AirPlay playback.
+- A fixed 5 ms allowance (`OUTPUT_PIPELINE_LATENCY_US`) that probably makes
+  the estimate 5 ms long.
+- One episode where the listener played nothing after an OTA and a channel
+  move, until the S3 started a new stream.
+- The listener's lead margin at 50 ms (its minimum-lead counter was not
+  cleared before the hour).
+- The listener build's settings (ring 4×128) live in a scratch defaults file,
+  not in the repository.
+
+## Where the relay firmware should live
+
+A note of 2026-12-14, after the relay bench test (`tools/relay-bench/`). It is a
+recommendation, not a decision. The relay is a box with two modules: a main module
+(ESP32-S3) that takes the audio in and sends it over a UART to a radio module
+(ESP32-C5), which sends it by ESP-NOW to ESP32-C5 speakers.
+
+**Recommended: the main module and the speakers stay on this firmware, and the radio
+module gets its own small firmware in this repository.** The radio firmware's size and
+start-up time have not been measured.
+
+### Main module: a board build of this firmware
+
+- It needs most of what is already here: Wi-Fi setup, the web pages, OTA, settings and
+  AirPlay input, and on a board with an amp header the TAS5805M driver and the board
+  code.
+- The bench build changed about 300 lines in existing files outside the link test,
+  mainly `audio_output.c`, `web_server.c` and `main.c`. The rest is new files behind
+  Kconfig options.
+- The work still to do (an S/PDIF receiver driver, CEC, the EDID read, burst parsing
+  and pairing) is new modules beside the existing ones, as Sendspin is.
+- A separate firmware would not remove the one real risk, a busy main module glitching
+  the TV's audio. That is a matter of task priorities and cores either way, and is
+  untested with I2S capture running.
+- The cost: it sits behind options that default to off, on a branch that has to keep
+  taking merges from `staging`.
+
+### Radio module: its own firmware, in this repository
+
+- It uses almost none of this firmware. It never joins Wi-Fi, serves no pages, has no
+  DAC and is flashed by the main module. Its work is UART in, parity coding and the raw
+  send.
+- A small image helps twice: the main module reflashes it over the link (14.7 s for a
+  1.7 MB image on the bench) and resets it when sending stalls.
+- It has to match the main module's version, which is why it belongs in this
+  repository: the main module's build should carry the radio image and reflash the
+  radio when the versions differ.
+- It needs one change first: the packet format, the parity code and the raw sender move
+  out of `main/linktest/` into a component that both projects use.
+
+### Speakers: this firmware
+
+- They need the amp and tuning code that is here: the crossover, driver EQ and bass
+  filters run in the TAS5805M through the existing driver and the `/bq` page.
+- A relay receiver is one more source behind `audio_output_set_source()`, the way
+  Sendspin is, so a speaker can still be an AirPlay speaker.
+- The C5 has the room: about 66 % of its CPU was spare playing AirPlay, and one channel
+  of AC-3 costs about 7 %.
+
+Two things follow for the speakers:
+
+- **One radio, one band at a time.** A listening speaker is off the home Wi-Fi unless
+  the router is on the link's channel. Its web page and OTA cannot be reached then, so
+  level, delay and updates have to go through the relay, or wait for a switch back to
+  Wi-Fi.
+- **The mode should be a stored setting that takes effect on a restart**, so the
+  AirPlay services do not start in relay mode. Internal RAM on the C5 was down to 68 KB
+  with AirPlay running.
