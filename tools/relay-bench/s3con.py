@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# s3con.py TIMEOUT "cmd" ["cmd" ...] : run commands on the S3 flasher console,
+# s3con.py TIMEOUT "cmd" ["cmd" ...] : run commands on a bench console,
 # printing output until the prompt returns (or TIMEOUT seconds per command).
-import serial, sys, time
-PORT = "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_E0:72:A1:F3:D5:40-if00"
+import os, serial, sys, time
+PORT = os.environ.get("PORT") or "/dev/serial/by-id/usb-Espressif_USB_JTAG_serial_debug_unit_E0:72:A1:F3:D5:40-if00"
 s = serial.Serial()
 s.port = PORT; s.baudrate = 115200; s.timeout = 0.2
 s.dtr = False; s.rts = False   # don't reset the S3 on open

@@ -13,7 +13,8 @@ project built with `config/sdkconfig.defaults.relaymain` and
 | `c5app/` | C5 program: reports its version on the link once a second |
 | `mkslot.py` | Wraps one C5 app image for the S3's `c5a`/`c5b` slot (`C5IM`) |
 | `mkslot2.py` | Builds a multi-region image (`C5MR`); also the format `POST /api/relay/flash` takes |
-| `s3con.py` | Runs commands on the `s3flash` console without resetting the S3 |
+| `s3con.py` | Runs commands on the `s3flash` console |
+| `i2sslave/` | Part 3: one C5 as an I2S slave in both directions, with an S3 on both ends of it |
 
 ## Wiring
 
@@ -95,5 +96,65 @@ On the S3's USB console (115200 baud):
 | `flashm A\|B [baud]` | Writes a multi-region (`C5MR`) image from a slot |
 | `cycle N [rom\|stub] [baud] [z]` | Writes A and B in turn N times and reports the pass count and times |
 
-`s3con.py TIMEOUT "cmd" ...` runs commands from a script. Set `PORT` at the top
-of it to the S3's `/dev/serial/by-id` path. It needs pyserial.
+`s3con.py TIMEOUT "cmd" ...` runs commands from a script. Give the S3's
+`/dev/serial/by-id` path as `PORT` in the environment. It needs pyserial.
+
+## `i2sslave`: the C5 as an I2S slave
+
+For a board whose one C5 receives an S/PDIF receiver's I2S and feeds the amp on
+the same clocks. The S3's port 0 stands in for the receiver (clock master) and
+its port 1 for the amp (slave). Port 0 sends a sample counter, the C5 sends back
+what it receives 2,688 samples (56 ms) later, and both boards check every
+sample. The right slot is the left one XOR a constant, so a stream that is off
+by a bit does not pass.
+
+| Signal | S3 pin | In the wire | C5 pin |
+|---|---|---|---|
+| Port 0 WS | GPIO 14 | 330 Ω | GPIO 2 |
+| Port 0 BCLK | GPIO 13 | 330 Ω | GPIO 3 |
+| Port 0 data out | GPIO 12 | 22 Ω | GPIO 0 |
+| Port 1 data in | GPIO 11 | 22 Ω | GPIO 1 |
+| Port 1 WS | GPIO 9 | 22 Ω | GPIO 2, at the C5's end of the 330 Ω |
+| Port 1 BCLK | GPIO 10 | 22 Ω | GPIO 3, at the C5's end of the 330 Ω |
+| Reset | GPIO 8 | | RST |
+| Request: C5 to be clock master | GPIO 17 | | GPIO 6 |
+| Answer: C5 is clock master | GPIO 18 | | GPIO 10 |
+
+One project builds both programs. It uses the main firmware's partition table,
+so a board's stored settings survive:
+
+```bash
+cd i2sslave
+for t in esp32s3 esp32c5; do
+  idf.py -B build-$t -DSDKCONFIG=build-$t/sdkconfig -DIDF_TARGET=$t build
+done
+idf.py -B build-esp32s3 -DSDKCONFIG=build-esp32s3/sdkconfig \
+  -p /dev/serial/by-id/<the S3's port> flash   # and the same for the C5
+```
+
+`bench.py` drives both consoles, for example an hour with the radio sending.
+Opening a port resets the board, so one run has to hold all its steps:
+
+```bash
+export S3PORT=/dev/serial/by-id/... C5PORT=/dev/serial/by-id/...
+./bench.py "s:drive 48000" "c:radio 1" w:3 s:clear c:clear poll:3600:300
+```
+
+| S3 command | What it does |
+|---|---|
+| `drive [rate]`, `stop`, `release` | Port 0 runs; stops its clocks with the pins still driven; lets the pins go |
+| `hand N` | Hands the clocks to the C5 and back N times |
+| `lost N [off_ms] [rate]` | Stops the clocks and starts them again, at `rate` every other time |
+| `fight S` | Both boards drive the clocks for S seconds |
+| `rst N [hold_ms]` | Resets the C5 and waits for its program |
+| `req 0\|1` | Sets the request line, to check the wire |
+
+| C5 command | What it does |
+|---|---|
+| `slave`, `rx` | Both directions, or receive only |
+| `radio 0\|1\|CHANNEL` | Sends the received audio as the relay does: 512 pairs a frame, 2 + 2 shards, 24 Mbps, channel 165. The gain in the packets is 0, so a listener plays silence |
+| `delay N`, `div N` | The delay in samples; the slave's internal clock as a multiple of BCLK |
+| `rate R` | The rate it uses as clock master |
+| `pins` | Edges and level on each header pin, to check the wiring |
+
+Both have `stat`, `events` and `clear`.
