@@ -200,7 +200,10 @@ static int wait_lock(uint32_t src, int timeout_ms) {
               esp_timer_get_time() - s_rx_us < 50000;
     portEXIT_CRITICAL(&s_mux);
     if (ok) {
-      return (int)((esp_timer_get_time() - t0) / 1000) - 300;
+      // Below 0 when the first buffer had mostly arrived before the call; -1 is
+      // the answer for no stream at all
+      int ms = (int)((esp_timer_get_time() - t0) / 1000) - 300;
+      return ms > 0 ? ms : 0;
     }
   }
   return -1;
