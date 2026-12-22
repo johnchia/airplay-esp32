@@ -9,6 +9,7 @@
  * as audio_eq_init_blank(). */
 
 #include "audio_eq.h"
+#include "audio_eq_fixed.h"
 
 #include <math.h>
 #include <stdarg.h>
@@ -70,6 +71,15 @@ esp_err_t settings_set_amp_mute(const uint8_t mute[SETTINGS_AMP_OUTPUTS]) {
 
 static int16_t s_in[MAX_FRAMES * 2];
 static int16_t s_out[MAX_FRAMES * 2];
+
+/* An unrounded output sample in int16 LSB. */
+static float out_lsb(audio_eq_out_t v) {
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+  return (float)v / (float)(1 << AUDIO_EQ_OUT_SHIFT);
+#else
+  return v;
+#endif
+}
 
 static void process(int16_t *buf, size_t frames) {
   for (size_t i = 0; i < frames; i += BLOCK) {
@@ -266,18 +276,18 @@ static void check_against_reference(const char *name,
         (unsigned)rate);
 }
 
-/* audio_eq_process_float() is the same filter handed over before rounding:
+/* audio_eq_process_unrounded() is the same filter handed over before rounding:
  * it rounds to exactly what audio_eq_process() writes, runs past full scale
  * where that one clips, and declines a chain that would change nothing. */
 static void test_float_output(void) {
   printf("float output rounds to the int16 output, unclipped\n");
-  static float outf[MAX_FRAMES * 2];
+  static audio_eq_out_t raw[MAX_FRAMES * 2];
   const uint32_t rate = 44100;
   const size_t frames = SECONDS(rate, 1);
 
   reset(rate);
   signal_mix(frames, rate, 3);
-  CHECK(!audio_eq_process_float(s_in, outf, BLOCK), "flat chain filtered");
+  CHECK(!audio_eq_process_unrounded(s_in, raw, BLOCK), "flat chain filtered");
 
   /* A hard-clipped bass under a +12 dB shelf. The preamp holds every sine at
    * or below full scale, but this square-ish wave comes out over it. */
@@ -310,13 +320,13 @@ static void test_float_output(void) {
   for (size_t i = 0; i < frames; i += BLOCK) {
     size_t n = frames - i < BLOCK ? frames - i : BLOCK;
     filtered =
-        audio_eq_process_float(s_in + 2 * i, outf + 2 * i, n) && filtered;
+        audio_eq_process_unrounded(s_in + 2 * i, raw + 2 * i, n) && filtered;
   }
 
   long differ = 0;
   float peak = 0.0f;
   for (size_t i = 0; i < frames * 2; i++) {
-    float v = outf[i];
+    float v = out_lsb(raw[i]);
     /* audio_eq.c's to_int16() */
     int16_t r = v >= 32767.0f    ? 32767
                 : v <= -32768.0f ? -32768
@@ -448,7 +458,7 @@ static void test_preamp_covers_peak(void) {
  * its centre to +3 dBFS, past full scale, for the volume to deal with. */
 static void test_boosts_at_full_level(void) {
   printf("boosts play at full level\n");
-  static float outf[MAX_FRAMES * 2];
+  static audio_eq_out_t raw[MAX_FRAMES * 2];
   const uint32_t rate = 48000;
   const size_t frames = SECONDS(rate, 1);
   tas58xx_bq_t chain[AUDIO_EQ_SLOTS];
@@ -467,12 +477,12 @@ static void test_boosts_at_full_level(void) {
   }
   for (size_t i = 0; i < frames; i += BLOCK) {
     size_t n = frames - i < BLOCK ? frames - i : BLOCK;
-    CHECK(audio_eq_process_float(s_in + 2 * i, outf + 2 * i, n),
+    CHECK(audio_eq_process_unrounded(s_in + 2 * i, raw + 2 * i, n),
           "float path declined the peak");
   }
   float pk = 0.0f;
   for (size_t i = frames / 2; i < frames; i++) {
-    pk = fmaxf(pk, fabsf(outf[2 * i]));
+    pk = fmaxf(pk, fabsf(out_lsb(raw[2 * i])));
   }
   double db = 20.0 * log10(pk / 32768.0);
   printf("  -3 dBFS sine under a +6 dB peak: %+.2f dBFS\n", db);
@@ -804,6 +814,163 @@ static void test_routing_ahead_of_filters(void) {
   }
 }
 
+/* Low corners are where a filter's rounding shows: its state moves in steps
+ * the size of the corner frequency. */
+static void test_low_corners(void) {
+  printf("low, narrow and very high sections stay on the reference\n");
+  static const uint32_t rates[] = {44100, 48000};
+  for (size_t r = 0; r < 2; r++) {
+    tas58xx_bq_t chain[AUDIO_EQ_SLOTS];
+    chain_flat(chain);
+    chain[0] = highpass(20.0f);
+    check_against_reference("20 Hz high-pass", chain, rates[r]);
+    chain[0].type = TAS58XX_BQ_BASS_SHELF;
+    chain[0].freq_hz = 30.0f;
+    chain[0].gain_db = 9.0f;
+    check_against_reference("30 Hz shelf +9 dB", chain, rates[r]);
+    chain[0] = peak(35.0f, 10.0f, 6.0f);
+    check_against_reference("35 Hz peak Q 10", chain, rates[r]);
+    for (int i = 0; i < AUDIO_EQ_SLOTS; i++) {
+      chain[i] = peak(30.0f * powf(500.0f, (float)i / 14.0f), 1.4f,
+                      i & 1 ? -6.0f : 6.0f);
+    }
+    check_against_reference("15 sections, +-6 dB", chain, rates[r]);
+    for (int i = 0; i < AUDIO_EQ_SLOTS; i++) {
+      chain[i] = peak(i & 1 ? 400.0f : 60.0f, 2.0f, i < 8 ? 3.0f : -3.0f);
+    }
+    check_against_reference("boosts ahead of their cuts", chain, rates[r]);
+    chain_flat(chain);
+    chain[0] = peak(19500.0f, 2.0f, 9.0f);
+    chain[1] = lowpass(21000.0f);
+    chain[2] = highpass(20500.0f);
+    check_against_reference("corners up against Nyquist", chain, rates[r]);
+  }
+}
+
+/* However far a chain boosts, a full-scale input may clip but must never
+ * wrap: a wrapped sample has the wrong sign where the true one is large. An
+ * edit in the middle must not make it wrap either. */
+static void test_overload(void) {
+  printf("overloaded chains clip, never wrap\n");
+  const uint32_t rate = 48000;
+  const size_t frames = SECONDS(rate, 1);
+  static audio_eq_out_t raw[MAX_FRAMES * 2];
+  static const struct {
+    float f, q, db;
+    int n;
+  } cases[] = {
+      {1000, 1, 12, 1},  {1000, 1, 12, 5},  {1000, 10, 12, 15},
+      {40, 10, 12, 2},   {40, 10, 12, 15},  {15000, 0.3f, 12, 15},
+      {20000, 5, 12, 3}, {23000, 1, 12, 4}, {60, 20, 12, 1},
+  };
+  for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+    tas58xx_bq_t chain[AUDIO_EQ_SLOTS];
+    chain_flat(chain);
+    reset(rate);
+    for (int i = 0; i < cases[c].n; i++) {
+      chain[i] = peak(cases[c].f, cases[c].q, cases[c].db);
+    }
+    CHECK(audio_eq_set_chain(0, chain) == ESP_OK, "case %zu rejected", c);
+    if (audio_eq_get_preamp_db() < -90.0f) {
+      continue; /* cut to nothing first: no level left to overload */
+    }
+    /* A full-scale square at the resonance: the worst a player can send. */
+    for (size_t i = 0; i < frames; i++) {
+      double ph = fmod(cases[c].f * (double)i / rate, 1.0);
+      s_in[2 * i] = s_in[2 * i + 1] = ph < 0.5 ? 32767 : -32768;
+    }
+    for (size_t i = 0; i < frames; i += BLOCK) {
+      size_t n = frames - i < BLOCK ? frames - i : BLOCK;
+      audio_eq_process_unrounded(s_in + 2 * i, raw + 2 * i, n);
+    }
+    ref_t r;
+    ref_init(&r, chain, rate);
+    double pre = pow(10.0, audio_eq_get_preamp_db() / 20.0);
+    /* Only where nothing clipped on the way does each sample have to match;
+     * past the format's range the sine at the resonance is what is left. */
+    double dot = 0, ee = 0, yy = 0, oo = 0;
+    for (size_t i = 0; i < frames; i++) {
+      double y = ref_step(&r, s_in[2 * i] * pre);
+      double o = out_lsb(raw[2 * i]);
+      if (i >= frames / 2) {
+        dot += y * o;
+        yy += y * y;
+        oo += o * o;
+        ee += (y - o) * (y - o);
+      }
+    }
+    double corr = dot / sqrt(yy * oo);
+    double err_db = 10 * log10(ee / yy);
+    printf("  %2d x %5.0f Hz Q %4.1f: true %+6.1f dBFS, correlation %.4f, "
+           "error %.0f dB\n",
+           cases[c].n, cases[c].f, cases[c].q,
+           10 * log10(2 * yy / (frames / 2.0)) - 90.3, corr, err_db);
+    CHECK(corr > 0.7, "case %zu wrapped (correlation %.3f)", c, corr);
+  }
+
+  /* From one overloaded design to another, over and over. */
+  tas58xx_bq_t a[AUDIO_EQ_SLOTS], b[AUDIO_EQ_SLOTS];
+  chain_flat(a);
+  chain_flat(b);
+  a[0] = peak(60.0f, 20.0f, 12.0f);
+  b[0] = peak(60.0f, 1.0f, -12.0f);
+  b[1] = peak(5000.0f, 1.0f, -1.0f);
+  reset(rate);
+  /* The edits ring well past full scale, in float too, but at 60 Hz: only a
+   * wrapped value jumps from one sample to the next. */
+  float worst = 0, last = 0;
+  signal_sine(frames, rate, 60.0, 32767.0);
+  for (size_t i = 0, k = 0; i < frames; i += BLOCK, k++) {
+    size_t n = frames - i < BLOCK ? frames - i : BLOCK;
+    if (k % 20 == 0) {
+      audio_eq_set_chain(0, k % 40 ? b : a);
+    }
+    audio_eq_process_unrounded(s_in + 2 * i, raw + 2 * i, n);
+    for (size_t j = i; j < i + n; j++) {
+      if (j > i) { /* an edit may step, as it does in float */
+        worst = fmaxf(worst, fabsf(out_lsb(raw[2 * j]) - last));
+      }
+      last = out_lsb(raw[2 * j]);
+    }
+  }
+  printf("  switching designs steps by %.0f LSB at most\n", worst);
+  CHECK(worst < 4 * 32768.0f, "an edit wrapped");
+}
+
+/* The scaling of the integer filter rests on this bound. */
+static void test_fixed_section_gain(void) {
+  printf("the integer filter's headroom covers its worst case\n");
+  double tightest = 0;
+  for (double lk = -5; lk <= 8; lk += 0.25) {
+    for (double lg = -8; pow(2, lg) <= EQ_FIX_MIRROR_G; lg += 0.25) {
+      const double k = pow(2, lk), g = pow(2, lg);
+      const double a1 = 1 / (1 + g * (g + k)), a2 = g * a1, a3 = g * a2;
+      double s1 = 0, s2 = 0, sum[5] = {0};
+      /* The worst input for a node drives it to the sum of |impulse
+       * response|. */
+      for (long i = 0; i < 1000000; i++) {
+        const double v0 = i == 0, v3 = v0 - s2;
+        const double v1 = a1 * s1 + a2 * v3;
+        const double v2 = s2 + a2 * s1 + a3 * v3;
+        s1 = 2 * v1 - s1;
+        s2 = 2 * v2 - s2;
+        const double node[5] = {v1, v2, s1, s2, v3};
+        for (int j = 0; j < 5; j++) {
+          sum[j] += fabs(node[j]);
+        }
+        if (i > 10 && fabs(s1) + fabs(s2) < 1e-8) {
+          break;
+        }
+      }
+      for (int j = 0; j < 5; j++) {
+        tightest = fmax(tightest, sum[j] / eq_fix_section_gain(g, k));
+      }
+    }
+  }
+  printf("  worst case at %.2f of the bound\n", tightest);
+  CHECK(tightest < 1.0, "bound exceeded: %.3f", tightest);
+}
+
 int main(int argc, char **argv) {
   /* audio_eq starts once per process, so each way is a run of its own. */
   const bool blank = argc > 1 && strcmp(argv[1], "blank") == 0;
@@ -813,6 +980,9 @@ int main(int argc, char **argv) {
         "init failed");
   test_flat_is_bit_exact();
   test_matches_reference();
+  test_low_corners();
+  test_overload();
+  test_fixed_section_gain();
   test_float_output();
   if (blank) {
     test_preamp_covers_peak();

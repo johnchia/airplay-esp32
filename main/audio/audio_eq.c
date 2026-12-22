@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "audio_eq.h"
+#include "audio_eq_fixed.h"
 
 #include "settings.h"
 
@@ -52,6 +53,20 @@ static const uint32_t k_cached_rates[] = {44100, 48000};
  * clear is at rest: silence in is silence out, with nothing to compute. */
 #define REST_LEVEL 1e-3f
 
+/* The number format of the audio path: float, or integers on a chip without
+ * an FPU. The design is worked out in floating point either way. */
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+typedef int32_t gain_t; /* Q30 */
+typedef int32_t state_t;
+typedef eq_fix_section_t section_t;
+#define GAIN_ONE (1 << 30)
+#else
+typedef float gain_t;
+typedef float state_t;
+typedef struct svf section_t;
+#define GAIN_ONE 1.0f
+#endif
+
 /* Stored chains. The header lets a build with different limits refuse the
  * file rather than read it crooked. */
 typedef struct {
@@ -84,7 +99,7 @@ typedef struct {
  * Same transfer function, but its state stays well scaled at low corner
  * frequencies, where a float32 direct-form biquad adds several LSB of
  * rounding noise. */
-typedef struct {
+typedef struct svf {
   float a1, a2, a3; /* integrator coefficients */
   float m0, m1, m2; /* output mix of input, band-pass and low-pass */
 } svf_t;
@@ -95,8 +110,11 @@ typedef struct {
   /* The chain slot each stage came from, so a section keeps its state when
    * the ones around it come and go. */
   uint8_t slot[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
-  float in_gain[AUDIO_EQ_CHANNELS]; /* preamp x trim x mute */
-  svf_t svf[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
+  gain_t in_gain[AUDIO_EQ_CHANNELS]; /* preamp x trim x mute */
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+  uint8_t in_shift[AUDIO_EQ_CHANNELS]; /* int16 to the filters' scale */
+#endif
+  section_t svf[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
 } eq_config_t;
 
 typedef struct {
@@ -151,9 +169,9 @@ static _Atomic int s_tb_mid = 1;
 static int s_tb_front = 2;
 static bool s_primed;
 static eq_config_t s_live;
-static float s_ic1[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
-static float s_ic2[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
-static float s_gain[AUDIO_EQ_CHANNELS] = {1.0f, 1.0f};
+static state_t s_ic1[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
+static state_t s_ic2[AUDIO_EQ_CHANNELS][AUDIO_EQ_SLOTS];
+static gain_t s_gain[AUDIO_EQ_CHANNELS] = {GAIN_ONE, GAIN_ONE};
 static bool s_resting;
 
 /* Set by audio_eq_reset() from any task; the writer clears its own state. */
@@ -183,26 +201,46 @@ static bool biquad_is_unity(const biquad_t *b) {
  * terms are positive exactly when the poles are inside the unit circle, so
  * this fails only for unstable or marginal sections.
  */
-static bool biquad_to_svf(const biquad_t *b, svf_t *out) {
+static bool biquad_to_svf(const biquad_t *b, section_t *out) {
   double c = 1.0 - b->a1 + b->a2;
   double d = 1.0 + b->a1 + b->a2;
   if (!(c > 0.0) || !(d > 0.0) || !(fabs(b->a2) < 1.0)) {
     return false;
   }
+  double b1 = b->b1;
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+  const bool mirrored = d / c > EQ_FIX_MIRROR_G * EQ_FIX_MIRROR_G;
+  if (mirrored) { /* a1 and b1 change sign, and a1's swaps c and d */
+    const double swap = c;
+    c = d;
+    d = swap;
+    b1 = -b1;
+  }
+#endif
   double g = sqrt(d / c);
   double k = (2.0 - 2.0 * b->a2) / (c * g);
-  double n2 = (b->b0 - b->b1 + b->b2) / c;
+  double n2 = (b->b0 - b1 + b->b2) / c;
   double n1 = (2.0 * b->b0 - 2.0 * b->b2) / c;
-  double n0 = (b->b0 + b->b1 + b->b2) / c;
+  double n0 = (b->b0 + b1 + b->b2) / c;
 
   double a1 = 1.0 / (1.0 + g * (g + k));
   double a2 = g * a1;
+  double a3 = g * a2;
+  double m0 = n2;
+  double m1 = n1 / g - n2 * k;
+  double m2 = n0 / (g * g) - n2;
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+  *out = eq_fix_section((const double[3]){a1, a2, a3},
+                        (const double[3]){m0, m1, m2}, g, k);
+  out->mirrored = mirrored;
+#else
   out->a1 = (float)a1;
   out->a2 = (float)a2;
-  out->a3 = (float)(g * a2);
-  out->m0 = (float)n2;
-  out->m1 = (float)(n1 / g - n2 * k);
-  out->m2 = (float)(n0 / (g * g) - n2);
+  out->a3 = (float)a3;
+  out->m0 = (float)m0;
+  out->m1 = (float)m1;
+  out->m2 = (float)m2;
+#endif
   return true;
 }
 
@@ -228,14 +266,19 @@ static mag_poly_t biquad_mag_poly(const biquad_t *b, double fs) {
   return m;
 }
 
+/* |H|^2 of one section at phi = sin^2(w/2). */
+static inline float section_mag2(const mag_poly_t *m, float phi) {
+  return (m->n0 + phi * (m->n1 + phi * m->n2)) /
+         (m->d0 + phi * (m->d1 + phi * m->d2));
+}
+
 /* |H|^2 of a whole chain at frequency f. */
 static float chain_mag2(const mag_poly_t *mag, int stages, float f, float fs) {
   float s = sinf((float)M_PI * f / fs);
   float phi = s * s;
   float mag2 = 1.0f;
   for (int n = 0; n < stages; n++) {
-    mag2 *= (mag[n].n0 + phi * (mag[n].n1 + phi * mag[n].n2)) /
-            (mag[n].d0 + phi * (mag[n].d1 + phi * mag[n].d2));
+    mag2 *= section_mag2(&mag[n], phi);
   }
   return mag2;
 }
@@ -310,6 +353,39 @@ static float preamp_for(const eq_config_t *cfg, uint32_t rate) {
   return pre_db;
 }
 
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+/* Headroom kept over the loudest sine, for waveforms that a filter piles up
+ * higher than any sine of the same peak. */
+#define HEADROOM_BITS 1
+#define HEADROOM_GRID 48
+
+/* How far up to shift an int16 so that a full-scale one still fits after
+ * every section of the chain, not only the last: a boost may come ahead of
+ * the cut that undoes it. A coarse look is enough. What it misses comes out
+ * of the headroom, and past that the filter clips rather than wraps. */
+static uint8_t in_shift_for(const mag_poly_t *mag, int stages, float fs) {
+  float peak = 1.0f;
+  for (int p = 0; p < HEADROOM_GRID + stages; p++) {
+    float f = 0.0f; /* DC, then 10 Hz to Nyquist, then each resonance */
+    if (p >= HEADROOM_GRID) {
+      f = mag[p - HEADROOM_GRID].f_res;
+    } else if (p > 0) {
+      f = 10.0f * powf(fs / 20.0f, (float)(p - 1) / (HEADROOM_GRID - 2));
+    }
+    const float s = sinf((float)M_PI * f / fs);
+    const float phi = s * s;
+    float mag2 = 1.0f;
+    for (int n = 0; n < stages; n++) {
+      mag2 *= section_mag2(&mag[n], phi);
+      peak = fmaxf(peak, mag2);
+    }
+  }
+  const float bits =
+      30.0f - 15.0f - HEADROOM_BITS - ceilf(0.5f * log2f(peak) - 0.01f);
+  return (uint8_t)fminf(fmaxf(bits, EQ_FIX_IN_SHIFT_MIN), EQ_FIX_IN_SHIFT_MAX);
+}
+#endif
+
 /* Design both channels of the current model at @p rate into @p cfg, and
  * return the preamp that went into it. Caller holds s_mutex. */
 static float design(uint32_t rate, eq_config_t *cfg) {
@@ -344,7 +420,14 @@ static float design(uint32_t rate, eq_config_t *cfg) {
   bool unity_gain = true;
   for (int ch = 0; ch < AUDIO_EQ_CHANNELS; ch++) {
     float db = pre_db + s_trim_db[ch];
-    cfg->in_gain[ch] = s_mute[ch] ? 0.0f : powf(10.0f, db / 20.0f);
+    const float gain = s_mute[ch] ? 0.0f : powf(10.0f, db / 20.0f);
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+    cfg->in_gain[ch] = eq_fix_from_double((double)gain, 30);
+    cfg->in_shift[ch] =
+        in_shift_for(s_model->mag[ch], cfg->stages[ch], (float)rate);
+#else
+    cfg->in_gain[ch] = gain;
+#endif
     if (s_mute[ch] || db != 0.0f) {
       unity_gain = false;
     }
@@ -556,6 +639,7 @@ uint32_t audio_eq_get_rate(void) {
   return s_rate;
 }
 
+#ifndef CONFIG_AUDIO_EQ_FIXED_POINT
 static inline int16_t to_int16(float v) {
   if (v >= 32767.0f) {
     return 32767;
@@ -568,25 +652,46 @@ static inline int16_t to_int16(float v) {
    * chain at unity gain gives the samples back unchanged. */
   return (int16_t)((int32_t)(v + 32768.5f) - 32768);
 }
+#endif
 
 /* Take over a new design without restarting the filters. A section that
  * carries on, retuned or not, keeps its state, which the SVF tolerates; only
  * one that was not running before starts from rest. */
 static void adopt(const eq_config_t *next) {
   for (int ch = 0; ch < AUDIO_EQ_CHANNELS; ch++) {
-    float ic1[AUDIO_EQ_SLOTS] = {0};
-    float ic2[AUDIO_EQ_SLOTS] = {0};
+    state_t ic1[AUDIO_EQ_SLOTS] = {0};
+    state_t ic2[AUDIO_EQ_SLOTS] = {0};
     bool running[AUDIO_EQ_SLOTS] = {false};
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+    int scale[AUDIO_EQ_SLOTS] = {0}; /* bits the state is shifted up by */
+    bool mirrored[AUDIO_EQ_SLOTS] = {false};
+#endif
     for (int n = 0; n < s_live.stages[ch]; n++) {
       const int slot = s_live.slot[ch][n];
       ic1[slot] = s_ic1[ch][n];
       ic2[slot] = s_ic2[ch][n];
       running[slot] = true;
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+      scale[slot] = s_live.in_shift[ch] - s_live.svf[ch][n].in_shift;
+      mirrored[slot] = s_live.svf[ch][n].mirrored;
+#endif
     }
     for (int n = 0; n < next->stages[ch]; n++) {
       const int slot = next->slot[ch][n];
-      s_ic1[ch][n] = running[slot] ? ic1[slot] : 0.0f;
-      s_ic2[ch][n] = running[slot] ? ic2[slot] : 0.0f;
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+      /* The new design may keep its state at another scale. Held to half of
+       * what the input may add, the two together cannot overflow. */
+      const int by =
+          next->in_shift[ch] - next->svf[ch][n].in_shift - scale[slot];
+      ic1[slot] = eq_fix_rescale(ic1[slot], by, EQ_FIX_LIMIT / 2);
+      ic2[slot] = eq_fix_rescale(ic2[slot], by, EQ_FIX_LIMIT / 2);
+      /* A mirrored section's state means nothing to a plain one, so a corner
+       * moved across that line, near Nyquist, starts from rest. */
+      running[slot] =
+          running[slot] && mirrored[slot] == next->svf[ch][n].mirrored;
+#endif
+      s_ic1[ch][n] = running[slot] ? ic1[slot] : 0;
+      s_ic2[ch][n] = running[slot] ? ic2[slot] : 0;
     }
   }
   memcpy(&s_live, next, sizeof(s_live));
@@ -609,6 +714,116 @@ static bool is_silent(const int16_t *buf, size_t frames) {
   return true;
 }
 
+/* Start of a block: pick up a new design and a pending reset, and return
+ * whether there is anything to do to @p in. */
+static bool wants_run(const int16_t *in, size_t frames, int mix, bool *silent) {
+  if (atomic_load_explicit(&s_tb_mid, memory_order_relaxed) & TB_FRESH) {
+    s_tb_front = atomic_exchange(&s_tb_mid, s_tb_front) & TB_INDEX;
+    adopt(&s_model->tb[s_tb_front]);
+  }
+  if (atomic_load_explicit(&s_reset_req, memory_order_relaxed) &&
+      atomic_exchange(&s_reset_req, false)) {
+    memset(s_ic1, 0, sizeof(s_ic1));
+    memset(s_ic2, 0, sizeof(s_ic2));
+    s_resting = true;
+  }
+  /* A routing has to be applied even with nothing to filter. */
+  if (mix == AUDIO_EQ_MIX_STEREO && !s_live.active && s_gain[0] == GAIN_ONE &&
+      s_gain[1] == GAIN_ONE) {
+    return false; /* flat, and done gliding: bit-exact passthrough */
+  }
+  /* Sources keep writing silence while idle; once the tails have died away
+   * there is nothing left to filter. Silence routes to silence. */
+  *silent = is_silent(in, frames);
+  return !(*silent && s_resting && s_gain[0] == s_live.in_gain[0] &&
+           s_gain[1] == s_live.in_gain[1]);
+}
+
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+/* Frames per pass of audio_eq_process(), through a buffer on its stack. */
+#define FIXED_CHUNK 64
+#define FIXED_SNAP  ((int32_t)(GAIN_SNAP * GAIN_ONE))
+
+static inline
+    __attribute__((always_inline)) gain_t glide(gain_t gain, gain_t target) {
+  if (gain != target) {
+    gain += (target - gain) >> 8; /* GAIN_GLIDE */
+    if (abs(target - gain) < FIXED_SNAP) {
+      gain = target;
+    }
+  }
+  return gain;
+}
+
+/* Tails in silence are cleared as soon as they stop mattering. An integer
+ * filter does not decay all the way to zero: it stalls where a step rounds to
+ * nothing, higher the lower its corner. Returns whether the channel is at
+ * rest. */
+static bool settle(int ch, bool silent) {
+  bool resting = silent;
+  for (int s = 0; silent && s < s_live.stages[ch]; s++) {
+    /* Half an int16 LSB, at this section's scale. */
+    const int bits = s_live.in_shift[ch] - s_live.svf[ch][s].in_shift - 1;
+    const int32_t clear_below = bits > 0 ? 1 << bits : 2;
+    if (abs(s_ic1[ch][s]) < clear_below && abs(s_ic2[ch][s]) < clear_below) {
+      s_ic1[ch][s] = 0;
+      s_ic2[ch][s] = 0;
+    } else {
+      resting = false;
+    }
+  }
+  return resting;
+}
+
+/* Filter @p in into @p out, in audio_eq_out_t. Returns false, having written
+ * nothing, when the input would come out unchanged. Section by section
+ * rather than sample by sample, so that each one's coefficients stay in
+ * registers. */
+static bool run(const int16_t *in, int32_t *out, size_t frames) {
+  const int mix = atomic_load_explicit(&s_mix, memory_order_relaxed);
+  bool silent;
+  if (!wants_run(in, frames, mix, &silent)) {
+    return false;
+  }
+  bool resting = silent;
+  for (int ch = 0; ch < AUDIO_EQ_CHANNELS; ch++) {
+    /* Twice each input's share of this output. */
+    const int32_t wl = mix == AUDIO_EQ_MIX_STEREO ? 2 * (ch == 0)
+                       : mix == AUDIO_EQ_MIX_MONO ? 1
+                       : mix == AUDIO_EQ_MIX_LEFT ? 2
+                                                  : 0;
+    const int32_t wr = 2 - wl;
+    const int up = s_live.in_shift[ch];
+    const gain_t target = s_live.in_gain[ch];
+    gain_t gain = s_gain[ch];
+    int32_t *const x = out + ch;
+    for (size_t i = 0; i < 2 * frames; i += 2) {
+      gain = glide(gain, target);
+      const int32_t src = in[i] * wl + in[i + 1] * wr;
+      /* At unity the product is exact. */
+      x[i] = eq_fix_mulh(src * (1 << (up + 1)), gain);
+    }
+    s_gain[ch] = gain;
+    for (int s = 0; s < s_live.stages[ch]; s++) {
+      eq_fix_run(&s_live.svf[ch][s], x, frames, &s_ic1[ch][s], &s_ic2[ch][s]);
+    }
+    const int by = AUDIO_EQ_OUT_SHIFT - up;
+    if (by < 0) {
+      const int32_t half = 1 << (-by - 1);
+      for (size_t i = 0; i < 2 * frames; i += 2) {
+        x[i] = (x[i] + half) >> -by;
+      }
+    } else {
+      for (size_t i = 0; i < 2 * frames; i += 2) {
+        x[i] = eq_fix_rescale(x[i], by, INT32_MAX);
+      }
+    }
+    resting = settle(ch, silent) && resting;
+  }
+  s_resting = resting;
+  return true;
+}
+#else
 /* One sample through a channel's sections. */
 static inline __attribute__((always_inline)) float
 filter(const svf_t *f, float *ic1, float *ic2, int stages, float x) {
@@ -660,27 +875,9 @@ static bool settle(int ch, bool silent) {
 static inline __attribute__((always_inline)) bool
 run(const int16_t *in, int16_t *out16, float *outf, bool as_float,
     size_t frames) {
-  if (atomic_load_explicit(&s_tb_mid, memory_order_relaxed) & TB_FRESH) {
-    s_tb_front = atomic_exchange(&s_tb_mid, s_tb_front) & TB_INDEX;
-    adopt(&s_model->tb[s_tb_front]);
-  }
-  if (atomic_load_explicit(&s_reset_req, memory_order_relaxed) &&
-      atomic_exchange(&s_reset_req, false)) {
-    memset(s_ic1, 0, sizeof(s_ic1));
-    memset(s_ic2, 0, sizeof(s_ic2));
-    s_resting = true;
-  }
   const int mix = atomic_load_explicit(&s_mix, memory_order_relaxed);
-  /* A routing has to be applied even with nothing to filter. */
-  if (mix == AUDIO_EQ_MIX_STEREO && !s_live.active && s_gain[0] == 1.0f &&
-      s_gain[1] == 1.0f) {
-    return false; /* flat, and done gliding: bit-exact passthrough */
-  }
-  /* Sources keep writing silence while idle; once the tails have died away
-   * there is nothing left to filter. Silence routes to silence. */
-  const bool silent = is_silent(in, frames);
-  if (silent && s_resting && s_gain[0] == s_live.in_gain[0] &&
-      s_gain[1] == s_live.in_gain[1]) {
+  bool silent;
+  if (!wants_run(in, frames, mix, &silent)) {
     return false;
   }
   bool resting = silent;
@@ -738,17 +935,46 @@ run(const int16_t *in, int16_t *out16, float *outf, bool as_float,
   return true;
 }
 
+#endif
+
 void audio_eq_reset(void) {
   atomic_store(&s_reset_req, true);
 }
 
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+void audio_eq_process(int16_t *buf, size_t frames) {
+  int32_t out[2 * FIXED_CHUNK];
+  while (frames > 0) {
+    const size_t n = frames < FIXED_CHUNK ? frames : FIXED_CHUNK;
+    if (run(buf, out, n)) {
+      for (size_t i = 0; i < 2 * n; i++) {
+        const int32_t v =
+            (out[i] >> AUDIO_EQ_OUT_SHIFT) +
+            ((out[i] >> (AUDIO_EQ_OUT_SHIFT - 1)) & 1); /* to nearest */
+        buf[i] = (int16_t)(v > INT16_MAX   ? INT16_MAX
+                           : v < INT16_MIN ? INT16_MIN
+                                           : v);
+      }
+    }
+    buf += 2 * n;
+    frames -= n;
+  }
+}
+
+bool audio_eq_process_unrounded(const int16_t *in, audio_eq_out_t *out,
+                                size_t frames) {
+  return run(in, out, frames);
+}
+#else
 void audio_eq_process(int16_t *buf, size_t frames) {
   (void)run(buf, buf, NULL, false, frames);
 }
 
-bool audio_eq_process_float(const int16_t *in, float *out, size_t frames) {
+bool audio_eq_process_unrounded(const int16_t *in, audio_eq_out_t *out,
+                                size_t frames) {
   return run(in, NULL, out, true, frames);
 }
+#endif
 
 bool audio_eq_get_chain(int ch, tas58xx_bq_t out[AUDIO_EQ_SLOTS]) {
   if (s_mutex == NULL || !out || ch < 0 || ch >= AUDIO_EQ_CHANNELS) {
@@ -774,7 +1000,7 @@ esp_err_t audio_eq_set_chain(int ch, const tas58xx_bq_t in[AUDIO_EQ_SLOTS]) {
      * not depend on the rate. */
     if (in[i].type == TAS58XX_BQ_CUSTOM) {
       biquad_t b = design_biquad(&in[i], (double)s_rate);
-      svf_t unused;
+      section_t unused;
       if (!biquad_is_unity(&b) && !biquad_to_svf(&b, &unused)) {
         ESP_LOGW(TAG, "ch %d slot %d rejected: unstable", ch, i);
         return ESP_ERR_INVALID_ARG;

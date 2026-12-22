@@ -19,7 +19,7 @@ preset of the same name. Both are generated from `config/targets.json` by
 | `esp32s3-uac` | ESP32-S3 | 8 MB | Enumerates as a [USB speaker](../features/usb-audio.md) |
 | `esp32s3-usb` | ESP32-S3 | 8 MB | Sends AirPlay audio out over USB instead of I2S; CI only |
 | `esp32s3-jtag` | ESP32-S3 | 8 MB | PlatformIO only: `esp32s3`, uploaded over the built-in USB JTAG |
-| `esp32c5` | ESP32-C5 | 8 MB | 5 GHz Wi-Fi |
+| `esp32c5` | ESP32-C5 | 8 MB | 5 GHz Wi-Fi. Adds the software EQ |
 | `esp32s31` | ESP32-S31 | 8 MB | Experimental, not built in CI |
 | `esp32p4` | ESP32-P4 | 16 MB | Wi-Fi through an ESP32-C6; experimental, not built in CI |
 

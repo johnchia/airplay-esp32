@@ -5,10 +5,12 @@ Requires Python 3 and a C compiler; no ESP-IDF installation or hardware needed.
 Run from any directory with: python3 tests/audio_eq/run.py
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shlex
 import subprocess
+import sys
 import tempfile
 
 
@@ -20,6 +22,11 @@ ROOT = HERE.parents[1]
 SHIMS = (
     "esp_err.h", "esp_heap_caps.h", "esp_log.h", "sdkconfig.h",
     "settings.h", "freertos/FreeRTOS.h", "freertos/semphr.h",
+)
+
+VARIANTS = (
+    ("float", []),
+    ("fixed-point", ["-DCONFIG_AUDIO_EQ_FIXED_POINT=1"]),
 )
 
 with tempfile.TemporaryDirectory(prefix="audio-eq-tests-") as temporary:
@@ -38,9 +45,25 @@ with tempfile.TemporaryDirectory(prefix="audio-eq-tests-") as temporary:
         str(HERE / "test.c"),
         str(ROOT / "main/audio/audio_eq.c"),
         str(ROOT / "components/dac_tas58xx/tas58xx_biquad.c"),
-        "-lm", "-o", str(build / "test"),
+        "-lm",
     ]
-    print("Software EQ host tests", flush=True)
-    subprocess.run(command, check=True)
-    subprocess.run([str(build / "test")], check=True)
-    subprocess.run([str(build / "test"), "blank"], check=True)
+    # The same tests on both number formats of the audio path: float, and the
+    # integers a chip without an FPU runs. Each is built and run on its own
+    # thread, and printed whole.
+    def suite(name, flags):
+        binary = str(build / name)
+        output = f"Software EQ host tests, {name}\n"
+        for step in (command + flags + ["-o", binary],
+                     [binary], [binary, "blank"]):
+            done = subprocess.run(step, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True)
+            output += done.stdout
+            if done.returncode != 0:
+                return False, output
+        return True, output
+
+    with ThreadPoolExecutor() as pool:
+        results = list(pool.map(suite, *zip(*VARIANTS)))
+    for _, output in results:
+        print(output, flush=True)
+    sys.exit(0 if all(ok for ok, _ in results) else 1)

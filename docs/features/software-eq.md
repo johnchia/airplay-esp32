@@ -5,23 +5,21 @@ DSP of their own. With `CONFIG_SOFTWARE_EQ` the ESP32 does the filtering itself 
 the same `/bq` page the TAS58xx boards use: 15 biquad sections per output, designed by the
 same code, plus a level and a mute per output.
 
-!!! warning "Needs a chip with an FPU"
-
-    The filters run in single-precision floating point, so the option exists only on the
-    ESP32, ESP32-S3, ESP32-S31 and ESP32-P4. The ESP32-S2 and ESP32-C5 have no FPU and do
-    not offer it.
+The filters run in single-precision floating point on the ESP32, ESP32-S3, ESP32-S31 and
+ESP32-P4. The ESP32-S2 and ESP32-C5 have no FPU and run the same filters in 32-bit
+integers instead.
 
 ## Enabling it
 
-The ESP32-S3, ESP32-S31 and ESP32-P4 firmware has it built in, so every board on those
-chips can use it without a build of its own. Whether it runs is decided at boot from the
-[board configuration](../boards/custom.md): it runs when `output` is `i2s` (not S/PDIF)
+The ESP32-S3, ESP32-S31, ESP32-P4 and ESP32-C5 firmware has it built in, so every board
+on those chips can use it without a build of its own. Whether it runs is decided at boot
+from the [board configuration](../boards/custom.md): it runs when `output` is `i2s` (not S/PDIF)
 and `dac.type` is anything but `tas57xx` or `tas58xx`, whose own DSP does the job. The
 USB-source build (`esp32s3-usb`) has no I2S output, so no software EQ either. The page
 itself ships in every filesystem image.
 
-The original ESP32's firmware leaves it out. To build it in, turn on **Software
-parametric EQ** under **Airplay ESP Configuration** in `menuconfig`, or layer
+The original ESP32's and the ESP32-S2's firmware leave it out. To build it in, turn on
+**Software parametric EQ** under **Airplay ESP Configuration** in `menuconfig`, or layer
 `config/sdkconfig.defaults.software-eq` onto the defaults of a fresh build:
 
 ```bash
@@ -69,7 +67,7 @@ to 16 bits and the software volume rounds it again. A DAC or amplifier that take
 words, such as the MAX98357A (which picks the word length from the bit clock), can be
 sent those instead: set `i2s.bits` to 32 in the board configuration, on the Hardware page
 or in the board's JSON. It takes effect on restart.
-The EQ then hands its output over in floating point, the volume is applied at full
+The EQ then hands its output over unrounded, the volume is applied at full
 precision, and the only rounding left is into the 32-bit word.
 
 It costs about 16 KB more internal RAM: the DMA ring doubles, and the words need buffers
@@ -85,6 +83,19 @@ Measured on an ESP32-S3 at 240 MHz, with 48 kHz audio:
 | Filtering, all 15 sections on both channels | 19 % of one core |
 | An edit (both rates redesigned, on the web server task) | 1–19 ms |
 | A clock change between 44.1 and 48 kHz | under 30 µs |
+
+On an ESP32-C5 at 240 MHz the integer filters take more. Measured while playing AirPlay at
+44.1 kHz with 32-bit output, with the same sections on both channels:
+
+| Sections per channel | EQ | Whole firmware |
+| --- | --- | --- |
+| None | – | 36 % |
+| 1 | 7 % | 42 % |
+| 5 | 10 % | 46 % |
+| 10 | 18 % | 54 % |
+| 15 | about 25 % | 62 % |
+
+Silence costs nothing on any chip: the filters stop once their tails have died away.
 
 The original ESP32 has not been measured. The EQ takes about 1 KB of internal RAM, for
 the running filters, and about 6 KB of PSRAM for everything else.

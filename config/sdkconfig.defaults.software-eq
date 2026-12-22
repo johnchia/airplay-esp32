@@ -3,7 +3,8 @@
 # Layer on top of a board's defaults, e.g.
 #   idf.py -DSDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.esp32s3;config/sdkconfig.defaults.software-eq" build
 #
-# Needs a chip with an FPU (ESP32, ESP32-S3, ESP32-S31, ESP32-P4), and is ignored on
-# boards with a TAS57xx or TAS58xx, whose own DSP backs the page instead.
+# Runs in floating point where the chip has an FPU and in integers where it has
+# none (ESP32-S2, ESP32-C5). Ignored on boards with a TAS57xx or TAS58xx, whose
+# own DSP backs the page instead.
 
 CONFIG_SOFTWARE_EQ=y

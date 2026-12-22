@@ -219,7 +219,37 @@ static void apply_volume(int16_t *buf, size_t frames, int32_t target) {
   }
 }
 
-#ifdef CONFIG_AUDIO_EQ
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+// The EQ's output times a Q15 volume, shifted right by @p shift to nearest
+// and held to @p max.
+static inline int32_t eq_times_volume(int32_t eq, int32_t gain, int shift,
+                                      int32_t max) {
+  const int64_t v = ((int64_t)eq * gain + ((int64_t)1 << (shift - 1))) >> shift;
+  return v > max ? max : v < -(int64_t)max - 1 ? -max - 1 : (int32_t)v;
+}
+
+// As the floating-point version below: the volume decides what clips.
+static void eq_volume_to_pcm16(const int32_t *eq, size_t frames, int32_t target,
+                               int16_t *pcm) {
+  for (size_t i = 0; i < frames * 2; i += 2) {
+    const int32_t gain = volume_step(target);
+    const int shift = AUDIO_EQ_OUT_SHIFT + 15;
+    pcm[i] = (int16_t)eq_times_volume(eq[i], gain, shift, INT16_MAX);
+    pcm[i + 1] = (int16_t)eq_times_volume(eq[i + 1], gain, shift, INT16_MAX);
+  }
+}
+
+static void eq_volume_to_words(const int32_t *eq, size_t frames, int32_t target,
+                               int32_t *words) {
+  for (size_t i = 0; i < frames * 2; i += 2) {
+    const int32_t gain = volume_step(target);
+    // int16 scale to a 32-bit word is 16 bits up, and Q15 is 15 down.
+    const int shift = AUDIO_EQ_OUT_SHIFT + 15 - 16;
+    words[i] = eq_times_volume(eq[i], gain, shift, INT32_MAX);
+    words[i + 1] = eq_times_volume(eq[i + 1], gain, shift, INT32_MAX);
+  }
+}
+#elif defined(CONFIG_AUDIO_EQ)
 static inline int16_t to_pcm16(float v) {
   if (v >= 32767.0f) {
     return 32767;
@@ -256,7 +286,7 @@ static void volume_to_words(const int16_t *pcm, size_t frames, int32_t target,
   }
 }
 
-#ifdef CONFIG_AUDIO_EQ
+#if defined(CONFIG_AUDIO_EQ) && !defined(CONFIG_AUDIO_EQ_FIXED_POINT)
 // Truncating is an error of 2^-31 of full scale, far below what a float
 // resolves, so only the range needs care.
 static inline int32_t to_word(float v) {
@@ -287,7 +317,7 @@ static void eq_volume_to_words(const float *eq, size_t frames, int32_t target,
 // size.
 typedef struct {
   int32_t *words;
-  float *eq;
+  void *eq; // audio_eq_out_t
 } out_bufs_t;
 
 static bool out_bufs_alloc(out_bufs_t *bufs, size_t frames) {
@@ -300,7 +330,7 @@ static bool out_bufs_alloc(out_bufs_t *bufs, size_t frames) {
     }
   }
   if (s_eq) {
-    bufs->eq = malloc(frames * 2 * sizeof(float));
+    bufs->eq = malloc(frames * 2 * sizeof(int32_t));
     if (bufs->eq == NULL) {
       free(bufs->words);
       bufs->words = NULL;
@@ -369,7 +399,7 @@ static const void *process_pcm(int16_t *buf, size_t frames, int32_t volume_q15,
   apply_channel_mode(buf, frames);
 #ifdef CONFIG_AUDIO_EQ
   if (s_eq && bufs->eq != NULL &&
-      audio_eq_process_float(buf, bufs->eq, frames)) {
+      audio_eq_process_unrounded(buf, bufs->eq, frames)) {
     if (wide) {
       eq_volume_to_words(bufs->eq, frames, volume_q15, bufs->words);
       return delayed(bufs->words, frames);

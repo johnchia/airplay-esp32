@@ -175,7 +175,7 @@ menu "Airplay ESP Configuration"
     config SOFTWARE_EQ
         bool "Software parametric EQ"
         depends on AUDIO_OUTPUT_I2S
-        depends on SOC_CPU_HAS_FPU && SPIRAM
+        depends on SPIRAM
         default n
         help
             Run the Biquad EQ page (/bq) on the ESP32 itself, for plain I2S
@@ -185,10 +185,10 @@ menu "Airplay ESP Configuration"
             and low-pass, notch, ...) plus a level trim and mute per output.
             Applies to AirPlay, Sendspin, USB and Bluetooth audio alike.
 
-            The filters run in single-precision floating point on the audio
-            task, so this needs a chip with an FPU (not the ESP32-S2 or
-            ESP32-C5), and the CPU it takes grows with the number of active
-            sections. Its tables live in PSRAM, so it needs that too.
+            The filters run on the audio task, in single-precision floating
+            point, or in 32-bit integers on a chip without an FPU (the
+            ESP32-S2 and ESP32-C5). The CPU they take grows with the number
+            of active sections. Their tables live in PSRAM.
             Boosts play at full level, so a loud track can clip; the volume
             is applied before the output is rounded, so turning it down
             cures that.
@@ -209,6 +209,10 @@ menu "Airplay ESP Configuration"
     config AUDIO_EQ
         bool
         default y if SOFTWARE_EQ || SOFTWARE_EQ_AB
+
+    config AUDIO_EQ_FIXED_POINT
+        bool
+        default y if AUDIO_EQ && !SOC_CPU_HAS_FPU
 
     choice OUTPUT_SAMPLE_RATE
         prompt "Output sample rate"

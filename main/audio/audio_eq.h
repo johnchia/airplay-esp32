@@ -82,14 +82,27 @@ uint32_t audio_eq_get_rate(void);
 void audio_eq_process(int16_t *buf, size_t frames);
 
 /**
+ * An unrounded sample on the int16 scale, with room far above full scale:
+ * a float whose full scale is 32768.0, or on a chip without an FPU an
+ * integer with AUDIO_EQ_OUT_SHIFT fractional bits.
+ */
+#ifdef CONFIG_AUDIO_EQ_FIXED_POINT
+typedef int32_t audio_eq_out_t;
+#define AUDIO_EQ_OUT_SHIFT 8
+#else
+typedef float audio_eq_out_t;
+#endif
+
+/**
  * The same filtering, handed over before rounding, which is how the output
- * stage takes it: @p in is filtered into @p out on the int16 scale (32768.0
- * is full scale), neither rounded nor clipped, so the volume applied
+ * stage takes it: @p in is filtered into @p out as audio_eq_out_t,
+ * neither rounded nor clipped, so the volume applied
  * afterwards loses nothing and decides what clips. Returns false, with
  * @p out untouched, wherever audio_eq_process() would leave its buffer as it
  * was: @p in is then the output as it stands.
  */
-bool audio_eq_process_float(const int16_t *in, float *out, size_t frames);
+bool audio_eq_process_unrounded(const int16_t *in, audio_eq_out_t *out,
+                                size_t frames);
 
 /**
  * Start the next audio from rest. A source that stops mid-stream leaves its
