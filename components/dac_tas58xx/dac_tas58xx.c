@@ -36,6 +36,12 @@
 #define TAS5805M_ADDR_47K  0x2E // ADR pin = 47 kΩ to DVDD
 #define TAS5805M_ADDR_120K 0x2F // ADR pin = 120 kΩ to DVDD
 
+/* ---------- TAS5815 I2C addresses (7-bit, SLOSEA8A Table 6-4) ---------- */
+#define TAS5815_ADDR_4K7  0x54 // ADR pin = 4.7 kΩ to DVDD
+#define TAS5815_ADDR_15K  0x55 // ADR pin = 15 kΩ to DVDD
+#define TAS5815_ADDR_47K  0x56 // ADR pin = 47 kΩ to DVDD
+#define TAS5815_ADDR_120K 0x57 // ADR pin = 120 kΩ to DVDD
+
 /* ---------- Register addresses (Book 0, Page 0) ---------- */
 #define REG_PAGE_SEL 0x00
 #define REG_BOOK_SEL 0x7F
@@ -130,6 +136,7 @@
 
 #define TAS5805M_DIE_ID 0x0
 #define TAS5825M_DIE_ID 0x95
+#define TAS5815_DIE_ID  0xA7
 
 static const char TAG[] = "TAS58xx DAC";
 
@@ -137,7 +144,21 @@ typedef enum {
   TAS58XX_MODEL_UNKNOWN = 0,
   TAS58XX_MODEL_TAS5805M = 1,
   TAS58XX_MODEL_TAS5825M = 2,
+  TAS58XX_MODEL_TAS5815 = 3,
 } tas58xx_model_t;
+
+static const char *model_name(tas58xx_model_t model) {
+  switch (model) {
+  case TAS58XX_MODEL_TAS5805M:
+    return "TAS5805M";
+  case TAS58XX_MODEL_TAS5825M:
+    return "TAS5825M";
+  case TAS58XX_MODEL_TAS5815:
+    return "TAS5815";
+  default:
+    return "unknown";
+  }
+}
 
 /* ---------- Init sequence ---------- */
 struct tas58xx_cmd_s {
@@ -272,6 +293,34 @@ static const struct tas58xx_cmd_s tas5805m_init_seq[] = {
     {0xFF, 0xFF} // End of table sentinel
 };
 
+/* The TAS5815's control registers are the TAS5805M's (SLOSEA8A Table 7-1),
+ * so it takes the same sequence without DSP_MISC, whose EQ bits are reserved
+ * here, and SDOUT_SEL, whose pin is not used. DSP_CTRL 0x01 is documented:
+ * the 96 kHz 2.0 flow, and the reset value.
+ *
+ * TI does not publish its coefficient map. The driver uses the TAS5805M's,
+ * and only once check_dsp_map() has found the ROM's defaults there: until
+ * then nothing is written to its DSP memory. */
+static const struct tas58xx_cmd_s tas5815_init_seq[] = {
+    {REG_PAGE_SEL, 0x00},
+    {REG_BOOK_SEL, 0x00},
+    {REG_PAGE_SEL, 0x00},
+    {REG_DEVICE_CTRL2, CTRL2_HIZ}, // Stop driving before the reset
+    {REG_RESET_CTRL, RESET_DIG_CORE | RESET_REG},
+    {REG_DEVICE_CTRL2, CTRL2_HIZ},
+    {REG_SAP_CTRL1, 0x00}, // I2S, 16-bit
+    {REG_CLOCK_DET_CTRL, 0x00},
+    {REG_DSP_CTRL, 0x01},
+    {REG_DIG_VOL_CTRL1, 0x33},
+    {REG_AUTO_MUTE_CTRL, 0x07},
+    {REG_AUTO_MUTE_TIME, AUTO_MUTE_TIME},
+    {REG_FAULT_CLEAR, 0x80},
+    {REG_DIG_VOL, DIG_VOL_0DB},
+    {REG_AGAIN, 0x00},
+
+    {0xFF, 0xFF} // End of table sentinel
+};
+
 /* ---------- State ---------- */
 
 /* Maximum number of TAS58xx chips managed on the shared I2C bus.
@@ -287,6 +336,8 @@ typedef struct {
   tas58xx_model_t model;          /* TAS5805M / TAS5825M */
   i2c_master_dev_handle_t handle; /* I2C device handle */
   bool dsp_defaults_written;      /* signal-path coeffs programmed */
+  bool dsp_map_checked;           /* TAS5815: ROM defaults compared */
+  bool dsp_map_ok;                /* ... and found where expected */
   bool pbtl_mono;                 /* bridged (PBTL) mono output stage */
   bool spk_muted;                 /* muted by enable_speaker(false) */
   tas58xx_mix_t mix;              /* input-mixer routing */
@@ -433,6 +484,11 @@ static float tas58xx_ch_scale(int dev, int ch) {
   return powf(10.0f, s_ch_gain_db[dev][ch] / 20.0f);
 }
 static esp_err_t bq_program_chain(void);
+static bool dsp_map_verified(const tas58xx_dev_t *dev);
+static inline esp_err_t select_book_page(uint8_t book, uint8_t page);
+static inline esp_err_t select_default_page(void);
+static void check_dsp_map(void);
+static void log_dsp_write_result(void);
 static void bq_chain_defaults(void);
 static bool bq_load_config(void);
 static bool bq_chain_is_flat(int dev);
@@ -464,6 +520,10 @@ static int tas58xx_detect(i2c_master_bus_handle_t bus) {
       {TAS5805M_ADDR_15K, TAS58XX_MODEL_TAS5805M, "TAS5805M"},
       {TAS5805M_ADDR_47K, TAS58XX_MODEL_TAS5805M, "TAS5805M"},
       {TAS5805M_ADDR_120K, TAS58XX_MODEL_TAS5805M, "TAS5805M"},
+      {TAS5815_ADDR_4K7, TAS58XX_MODEL_TAS5815, "TAS5815"},
+      {TAS5815_ADDR_15K, TAS58XX_MODEL_TAS5815, "TAS5815"},
+      {TAS5815_ADDR_47K, TAS58XX_MODEL_TAS5815, "TAS5815"},
+      {TAS5815_ADDR_120K, TAS58XX_MODEL_TAS5815, "TAS5815"},
   };
 
   if (!bus) {
@@ -482,6 +542,8 @@ static int tas58xx_detect(i2c_master_bus_handle_t bus) {
       s_devs[found].model = candidates[i].model;
       s_devs[found].handle = NULL;
       s_devs[found].dsp_defaults_written = false;
+      s_devs[found].dsp_map_checked = false;
+      s_devs[found].dsp_map_ok = false;
       s_devs[found].pbtl_mono = false;
       s_devs[found].spk_muted = false;
       s_devs[found].mix = TAS58XX_MIX_STEREO;
@@ -979,16 +1041,17 @@ static esp_err_t tas58xx_apply_pbtl(tas58xx_dev_t *dev) {
 }
 
 /*
- * Hold a TAS5805M to BD modulation. 1SPW and Hybrid need at least 15 uH above
- * 12 V PVDD (SLASEH5D Table 8-2) and these boards have 10 uH, so neither the
- * init sequence nor a PPC3 dump may leave one selected. Only DAMP_MOD
- * changes; DAMP_PBTL and FSW_SEL are kept. The TAS5825M is left as it is
- * (its FSW_SEL codes differ). Like tas58xx_apply_pbtl(), this runs in HiZ on
+ * Hold a TAS5805M or TAS5815 to BD modulation. 1SPW and Hybrid need at least 15
+ * uH above 12 V PVDD (SLASEH5D Table 8-2) and these boards have 10 uH, so
+ * neither the init sequence nor a PPC3 dump may leave one selected. Only
+ * DAMP_MOD changes; DAMP_PBTL and FSW_SEL are kept. The TAS5825M is left as it
+ * is (its FSW_SEL codes differ). Like tas58xx_apply_pbtl(), this runs in HiZ on
  * every power-on, as DEEP_SLEEP resets DEVICE_CTRL1. Assumes REG_LOCK is held
  * and s_cur == dev.
  */
 static esp_err_t tas58xx_apply_bd_mod(tas58xx_dev_t *dev) {
-  if (dev->model != TAS58XX_MODEL_TAS5805M) {
+  if (dev->model != TAS58XX_MODEL_TAS5805M &&
+      dev->model != TAS58XX_MODEL_TAS5815) {
     return ESP_OK;
   }
   uint8_t ctrl1 = 0;
@@ -1326,11 +1389,10 @@ static esp_err_t tas58xx_init_one(tas58xx_dev_t *dev) {
     const tas58xx_model_t die_model =
         (die_id == TAS5825M_DIE_ID)   ? TAS58XX_MODEL_TAS5825M
         : (die_id == TAS5805M_DIE_ID) ? TAS58XX_MODEL_TAS5805M
+        : (die_id == TAS5815_DIE_ID)  ? TAS58XX_MODEL_TAS5815
                                       : TAS58XX_MODEL_UNKNOWN;
-    ESP_LOGI(TAG, "@0x%02X Die ID: 0x%02X %s", dev->addr, die_id,
-             (die_model == TAS58XX_MODEL_TAS5825M)   ? "(TAS5825M)"
-             : (die_model == TAS58XX_MODEL_TAS5805M) ? "(TAS5805M)"
-                                                     : "(UNEXPECTED!)");
+    ESP_LOGI(TAG, "@0x%02X Die ID: 0x%02X (%s)", dev->addr, die_id,
+             model_name(die_model));
     /*
      * The model in use came from the I2C address, which is a different range
      * per part. A disagreement means the wrong init sequence and coefficient
@@ -1340,10 +1402,8 @@ static esp_err_t tas58xx_init_one(tas58xx_dev_t *dev) {
      */
     if (die_model != TAS58XX_MODEL_UNKNOWN && die_model != dev->model) {
       ESP_LOGW(TAG, "@0x%02X address says %s but the die reads 0x%02X (%s)",
-               dev->addr,
-               dev->model == TAS58XX_MODEL_TAS5825M ? "TAS5825M" : "TAS5805M",
-               die_id,
-               die_model == TAS58XX_MODEL_TAS5825M ? "TAS5825M" : "TAS5805M");
+               dev->addr, model_name(dev->model), die_id,
+               model_name(die_model));
     }
   } else {
     ESP_LOGE(TAG, "@0x%02X Failed to read die ID: %s", dev->addr,
@@ -1391,18 +1451,17 @@ static esp_err_t tas58xx_init_one(tas58xx_dev_t *dev) {
 
   tas58xx_dump_status("post-init");
 
-  ESP_LOGI(TAG, "%s @0x%02X initialized",
-           dev->model == TAS58XX_MODEL_TAS5805M ? "TAS5805M" : "TAS5825M",
-           dev->addr);
+  ESP_LOGI(TAG, "%s @0x%02X initialized", model_name(dev->model), dev->addr);
   return ESP_OK;
 }
 
 /* Run the built-in register init sequence for dev's model. */
 static esp_err_t tas58xx_run_init_seq(tas58xx_dev_t *dev) {
   esp_err_t err;
-  const struct tas58xx_cmd_s *seq = (dev->model == TAS58XX_MODEL_TAS5825M)
-                                        ? tas5825m_init_seq
-                                        : tas5805m_init_seq;
+  const struct tas58xx_cmd_s *seq =
+      (dev->model == TAS58XX_MODEL_TAS5825M)  ? tas5825m_init_seq
+      : (dev->model == TAS58XX_MODEL_TAS5815) ? tas5815_init_seq
+                                              : tas5805m_init_seq;
 
   ESP_LOGI(TAG, "@0x%02X running init sequence (%s)...", dev->addr,
            dev->pbtl_mono ? "PBTL mono" : "BTL stereo");
@@ -1468,7 +1527,7 @@ static esp_err_t tas58xx_init(void *i2c_bus) {
   // Detect all chips on the bus (up to TAS58XX_MAX_DEVICES)
   s_dev_count = tas58xx_detect(s_bus_handle);
   if (s_dev_count == 0) {
-    ESP_LOGE(TAG, "No TAS5825M/TAS5805M detected on I2C bus!");
+    ESP_LOGE(TAG, "No TAS5825M/TAS5805M/TAS5815 detected on I2C bus!");
     return ESP_ERR_NOT_FOUND;
   }
 
@@ -1754,8 +1813,17 @@ static void set_power_mode_dev(tas58xx_dev_t *dev, dac_power_mode_t mode) {
      * read back from the dump at load, so pushing it here restores that
      * tuning — or the user's edit of it.
      */
-    tas58xx_apply_input_mix();
-    bq_program_chain();
+    if (dev->model == TAS58XX_MODEL_TAS5815 && !dev->dsp_map_checked &&
+        reached_play) {
+      check_dsp_map();
+    }
+    if (dsp_map_verified(dev)) {
+      tas58xx_apply_input_mix();
+      bq_program_chain();
+      if (dev->model == TAS58XX_MODEL_TAS5815) {
+        log_dsp_write_result();
+      }
+    }
 
     /* Unmute, unless enable_speaker() has the outputs muted (a speaker
      * fault): coming back from sleep or a retune must not lift that. */
@@ -2443,12 +2511,20 @@ static uint32_t tas58xx_flow_sample_rate(void) {
   return (uint32_t)s_bq_fs;
 }
 
+/* Whether the part's coefficient addresses are known. A write to a wrong one
+ * can put full-scale noise on the outputs, so a part whose map is not
+ * verified gets none. */
+static bool dsp_map_verified(const tas58xx_dev_t *dev) {
+  return dev->model == TAS58XX_MODEL_TAS5805M ||
+         dev->model == TAS58XX_MODEL_TAS5825M || dev->dsp_map_ok;
+}
+
 /* The rate a chip's sections run at, which is what they are designed for. A
  * TAS5805M's EQ sits behind a converter to 96 or 88.2 kHz, so it is not the
  * I2S rate; a TAS5825M's runs at the I2S rate. */
 static double bq_design_fs(int dev) {
   if (dev >= 0 && dev < s_dev_count &&
-      s_devs[dev].model == TAS58XX_MODEL_TAS5805M) {
+      s_devs[dev].model != TAS58XX_MODEL_TAS5825M) {
     return tas5805m_dsp_rate(s_bq_fs);
   }
   return s_bq_fs;
@@ -2915,6 +2991,9 @@ static esp_err_t program_biquad_pair(int bq, const uint8_t *left_data,
                                      const uint8_t *right_data) {
   esp_err_t err;
 
+  if (!dsp_map_verified(s_cur)) {
+    return ESP_ERR_NOT_SUPPORTED;
+  }
   if (s_cur->model == TAS58XX_MODEL_TAS5825M) {
     /* Ensure DSP has all signal-path defaults before using custom coefficients
      */
@@ -2930,10 +3009,10 @@ static esp_err_t program_biquad_pair(int bq, const uint8_t *left_data,
     goto out;
   }
 
-  const eq_bq_addr_t *eq_left_addr = (s_cur->model == TAS58XX_MODEL_TAS5805M)
+  const eq_bq_addr_t *eq_left_addr = (s_cur->model != TAS58XX_MODEL_TAS5825M)
                                          ? tas5805m_eq_left_addr
                                          : tas5825m_eq_left_addr;
-  const eq_bq_addr_t *eq_right_addr = (s_cur->model == TAS58XX_MODEL_TAS5805M)
+  const eq_bq_addr_t *eq_right_addr = (s_cur->model != TAS58XX_MODEL_TAS5825M)
                                           ? tas5805m_eq_right_addr
                                           : tas5825m_eq_right_addr;
 
@@ -2972,7 +3051,7 @@ out:
 /** Whether the EQ block is bypassed, read from the part. */
 static esp_err_t read_eq_bypassed(bool *bypassed) {
   esp_err_t err;
-  if (s_cur->model == TAS58XX_MODEL_TAS5805M) {
+  if (s_cur->model != TAS58XX_MODEL_TAS5825M) {
     uint8_t value = 0;
     err = select_default_page();
     if (err == ESP_OK) {
@@ -2997,6 +3076,9 @@ static esp_err_t write_eq_mode(bool enable) {
   esp_err_t err;
 
   switch (s_cur->model) {
+  /* The TAS5815's datasheet marks both bits reserved. Bit 3 was checked by
+   * ear: with it set, a filter on one channel leaves the other alone. */
+  case TAS58XX_MODEL_TAS5815:
   case TAS58XX_MODEL_TAS5805M: {
     select_default_page();
 
@@ -3270,6 +3352,9 @@ static esp_err_t bq_program_chain(void) {
   if (!s_bq_ready) {
     bq_chain_defaults();
   }
+  if (!dsp_map_verified(s_cur)) {
+    return ESP_ERR_NOT_SUPPORTED;
+  }
 
   for (int i = 0; i < TAS58XX_BQ_SLOTS; i++) {
     uint8_t left[EQ_COEFF_BYTES], right[EQ_COEFF_BYTES];
@@ -3304,8 +3389,8 @@ static esp_err_t bq_program_chain(void) {
  * PLAY (coefficient RAM writes require active I2S clocks).
  */
 static esp_err_t tas58xx_apply_input_mix(void) {
-  const bool is_5805 = (s_cur->model == TAS58XX_MODEL_TAS5805M);
-  if (!is_5805 && s_cur->model != TAS58XX_MODEL_TAS5825M) {
+  const bool is_5805 = (s_cur->model != TAS58XX_MODEL_TAS5825M);
+  if (!dsp_map_verified(s_cur)) {
     return ESP_ERR_NOT_SUPPORTED; /* unknown part — the map is unverified */
   }
   /* Routing anything but the pair straight through is a process-flow change,
@@ -3512,7 +3597,8 @@ esp_err_t dac_tas58xx_bq_readback(int dev, int ch, tas58xx_bq_readback_t *out) {
     bq_chain_defaults();
   }
   s_cur = &s_devs[dev];
-  const bool is_5805 = (s_cur->model == TAS58XX_MODEL_TAS5805M);
+  /* The TAS5815 has the TAS5805M's addresses (check_dsp_map()). */
+  const bool is_5805 = (s_cur->model != TAS58XX_MODEL_TAS5825M);
   const eq_bq_addr_t *addr =
       is_5805 ? (ch ? tas5805m_eq_right_addr : tas5805m_eq_left_addr)
               : (ch ? tas5825m_eq_right_addr : tas5825m_eq_left_addr);
@@ -3548,6 +3634,77 @@ static esp_err_t read_coeff32(uint8_t page, uint8_t sub_addr, int32_t *out) {
   *out = (int32_t)(((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) |
                    ((uint32_t)b[2] << 8) | b[3]);
   return err;
+}
+
+/* A ROM default against its nominal value: the TAS5815's unity biquad reads
+ * one LSB low (0x07FFFFFF). */
+static bool near_word(int32_t got, int32_t want) {
+  return got == want || got == want - 1;
+}
+
+/*
+ * Whether a TAS5815 keeps its input mixer and its thirty biquads where the
+ * TAS5805M does, judged by finding the ROM's pass-through defaults there. Runs
+ * once per bring-up, before the driver's first write to DSP memory; a chip
+ * that fails plays with its defaults and no EQ. Assumes REG_LOCK is held,
+ * s_cur is set and the chip is in PLAY.
+ */
+static void check_dsp_map(void) {
+  static const int32_t mixer[4] = {0x00800000, 0, 0, 0x00800000};
+  int32_t got[4] = {0};
+  int bad_bq = 0;
+  bool mixer_ok = true;
+
+  esp_err_t err = select_book_page(MIX_BOOK, MIX_PAGE_5805);
+  for (int i = 0; i < 4 && err == ESP_OK; i++) {
+    err =
+        read_coeff32(MIX_PAGE_5805, (uint8_t)(MIX_BASE_5805 + 4 * i), &got[i]);
+    mixer_ok = mixer_ok && near_word(got[i], mixer[i]);
+  }
+  if (err == ESP_OK) {
+    err = select_book_page(BQ_COEFF_BOOK, 0x00);
+  }
+  for (int i = 0; i < 2 * TAS58XX_BQ_SLOTS && err == ESP_OK; i++) {
+    const eq_bq_addr_t *a = i < TAS58XX_BQ_SLOTS
+                                ? &tas5805m_eq_left_addr[i]
+                                : &tas5805m_eq_right_addr[i - TAS58XX_BQ_SLOTS];
+    uint8_t raw[EQ_COEFF_BYTES] = {0};
+    err = read_biquad_raw(a->page, a->sub_addr, raw);
+    bool ok = near_word((int32_t)(((uint32_t)raw[0] << 24) |
+                                  ((uint32_t)raw[1] << 16) |
+                                  ((uint32_t)raw[2] << 8) | raw[3]),
+                        FP_ONE);
+    for (int k = 4; k < EQ_COEFF_BYTES; k++) {
+      ok = ok && raw[k] == 0;
+    }
+    bad_bq += ok ? 0 : 1;
+  }
+  select_default_page();
+  if (err != ESP_OK) {
+    ESP_LOGW(TAG, "@0x%02X DSP map check: %s; trying again at the next play",
+             s_cur->addr, esp_err_to_name(err));
+    return;
+  }
+
+  s_cur->dsp_map_checked = true;
+  s_cur->dsp_map_ok = mixer_ok && bad_bq == 0;
+  ESP_LOGI(TAG,
+           "@0x%02X DSP map check: mixer %08" PRIx32 " %08" PRIx32 " %08" PRIx32
+           " %08" PRIx32 ", %d of %d biquads unexpected: EQ %s",
+           s_cur->addr, (uint32_t)got[0], (uint32_t)got[1], (uint32_t)got[2],
+           (uint32_t)got[3], bad_bq, 2 * TAS58XX_BQ_SLOTS,
+           s_cur->dsp_map_ok ? "on" : "OFF");
+}
+
+/* Log whether the TAS5815 took the last biquads and kept the EQ mode bits its
+ * datasheet marks reserved. */
+static void log_dsp_write_result(void) {
+  uint8_t fault = 0;
+  uint8_t misc = 0;
+  tas58xx_read_reg(REG_GLOBAL_FAULT1, &fault);
+  tas58xx_read_reg(REG_DSP_MISC, &misc);
+  ESP_LOGI(TAG, "@0x%02X EQ written: biquad write fault %d, DSP_MISC 0x%02X",
+           s_cur->addr, (fault >> 6) & 1, misc);
 }
 
 /* ---------- Output stage readback (/api/dac/diag) ---------- */
@@ -3596,6 +3753,7 @@ esp_err_t dac_tas58xx_diag_get(int dev, tas58xx_diag_t *out) {
   s_cur = &s_devs[dev];
   out->addr = s_devs[dev].addr;
   out->is_tas5825m = s_devs[dev].model == TAS58XX_MODEL_TAS5825M;
+  out->model = model_name(s_devs[dev].model);
   esp_err_t err = tas58xx_read_reg(REG_DEVICE_CTRL1, &out->ctrl1);
   if (err == ESP_OK) {
     err = tas58xx_read_reg(REG_DEVICE_CTRL2, &out->ctrl2);
@@ -3617,7 +3775,7 @@ esp_err_t dac_tas58xx_limit_readback(int dev, tas58xx_limit_readback_t *out) {
   if (s_reg_mutex == NULL) {
     return ESP_ERR_INVALID_STATE;
   }
-  if (s_devs[dev].model != TAS58XX_MODEL_TAS5805M) {
+  if (s_devs[dev].model == TAS58XX_MODEL_TAS5825M) {
     return ESP_ERR_NOT_SUPPORTED;
   }
   memset(out, 0, sizeof(*out));

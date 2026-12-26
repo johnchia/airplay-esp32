@@ -1,0 +1,14 @@
+# Loud-EH rev D image: an ESP32-C5-WROOM-1U-N16R8 on the CYPD3177 controller
+# and a two-channel TAS5815 amp board. The pins are in
+# config/boards/loud-eh-c5.json; this layer adds the amplifier's supply
+# switch, which works as on the S3 board (sdkconfig.defaults.loud-eh-tas5805m)
+# on other pins.
+#   idf.py --preset esp32c5 -B build-m/loud-eh-c5 \
+#          -DSDKCONFIG_DEFAULTS="config/sdkconfig.defaults;config/sdkconfig.defaults.loud-eh-c5" \
+#          -DAIRPLAY_BOARD=loud-eh-c5 build
+CONFIG_PVDD_SWITCH=y
+CONFIG_PVDD_SWITCH_ENABLE_GPIO=1
+CONFIG_PVDD_SWITCH_FAULT_GPIO=2
+CONFIG_PVDD_SWITCH_SENSE_GPIO=3
+CONFIG_PVDD_SWITCH_SENSE_TOP_OHMS=100000
+CONFIG_PVDD_SWITCH_SENSE_BOTTOM_OHMS=12000

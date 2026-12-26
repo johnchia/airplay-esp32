@@ -363,6 +363,7 @@ bool dac_tas58xx_is_first_pbtl_forced(void);
 typedef struct {
   uint8_t addr;
   bool is_tas5825m;
+  const char *model; // "TAS5815" etc., static storage
   uint8_t ctrl1;
   uint8_t ctrl2;
   uint8_t warning;

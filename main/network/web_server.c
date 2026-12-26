@@ -3925,8 +3925,7 @@ static esp_err_t dac_diag_get_handler(httpd_req_t *req) {
     cJSON *amp = cJSON_CreateObject();
     cJSON_AddItemToArray(amps, amp);
     cJSON_AddNumberToObject(amp, "addr", diag.addr);
-    cJSON_AddStringToObject(amp, "model",
-                            diag.is_tas5825m ? "TAS5825M" : "TAS5805M");
+    cJSON_AddStringToObject(amp, "model", diag.model);
     cJSON_AddNumberToObject(amp, "ctrl1", diag.ctrl1);
     cJSON_AddNumberToObject(amp, "fsw_khz", diag.fsw_khz);
     cJSON_AddStringToObject(amp, "mod", mods[diag.mod & 3]);

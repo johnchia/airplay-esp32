@@ -1,0 +1,21 @@
+{
+  "id": "loud-eh-c5",
+  "name": "Loud-EH rev D (ESP32-C5)",
+  "chip": "esp32c5",
+  "i2s": {
+    "bck": 9,
+    "ws": 6,
+    "dout": 7
+  },
+  "i2c": {
+    "sda": 10,
+    "scl": 26
+  },
+  "dac": {
+    "type": "tas58xx",
+    "pdn": [
+      8
+    ],
+    "gain_unknown_supply": -16
+  }
+}

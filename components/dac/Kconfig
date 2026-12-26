@@ -13,11 +13,11 @@ menu "DAC Configuration"
             board config with "dac": {"type": "tas57xx"}.
 
     config DAC_TAS58XX
-        bool "TI TAS58xx (TAS5825M/TAS5805M) driver"
+        bool "TI TAS58xx (TAS5825M/TAS5805M/TAS5815) driver"
         default y
         help
-            Build the TI TAS5825M / TAS5805M DAC/amplifier driver, for a
-            board config with "dac": {"type": "tas58xx"}.
+            Build the TI TAS5825M / TAS5805M / TAS5815 DAC/amplifier
+            driver, for a board config with "dac": {"type": "tas58xx"}.
 
     config DAC_ES8311
         bool "ESS ES8311 (stereo audio codec) driver"
